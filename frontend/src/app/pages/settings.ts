@@ -150,8 +150,14 @@ export class Settings implements OnInit {
   }
   async load() {
     this.busy.set(true);
+    this.error.set('');
+    const requested = this.mode;
+    // Drop the previous mode's values first: if this load fails, saving must not
+    // write PAPER numbers into LIVE (or vice versa).
+    this.form = {};
     try {
-      this.form = await this.api.get('/settings?mode=' + this.mode);
+      const loaded = await this.api.get('/settings?mode=' + requested);
+      if (requested === this.mode) this.form = loaded;
     } catch (e) {
       this.error.set(message(e));
     } finally {
@@ -159,6 +165,10 @@ export class Settings implements OnInit {
     }
   }
   async save() {
+    if (!Object.keys(this.form).length) {
+      this.error.set('Settings for ' + this.mode + ' did not load. Reselect the mode and retry.');
+      return;
+    }
     this.busy.set(true);
     this.error.set('');
     try {

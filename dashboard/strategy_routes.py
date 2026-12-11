@@ -229,7 +229,10 @@ def start_strategy_engine(sid):
         if ue.state.kite_auth_error or not ue.broker.kite.access_token:
             return _bad('Connect Kite before starting a strategy.', 409)
         validate_strategy(s.to_dict())
-        snap = ue.start_equity_strategy(s.to_dict(), paper=not live)
+        try:
+            snap = ue.start_equity_strategy(s.to_dict(), paper=not live)
+        except RuntimeError as exc:
+            return _bad(str(exc), 409)
         s.is_running = True
         s.run_mode   = "LIVE" if live else "PAPER"
         db.commit()
@@ -251,7 +254,10 @@ def stop_strategy_engine(sid):
     with SessionLocal() as lookup:
         if not lookup.query(Strategy).filter_by(id=sid, user_id=uid).first():
             return _bad('Strategy not found.', 404)
-    ue.stop_equity_strategy(sid)
+    try:
+        ue.stop_equity_strategy(sid)
+    except RuntimeError as exc:
+        return _bad(str(exc), 409)
     db = SessionLocal()
     try:
         s = db.query(Strategy).filter_by(id=sid, user_id=uid).first()

@@ -5,7 +5,9 @@ import time
 
 from config.settings import TradingConfig
 from core.state import BotState
+from core.market_calendar import is_trading_day
 from core.strategy import ORBStrategy
+from db.open_positions import clear_open_position, load_open_position, save_open_position
 from execution.broker import KiteBroker
 from execution.notify import send_trade_alert
 
@@ -33,6 +35,13 @@ class TradingEngine:
         self._stop_event = threading.Event()
         self._live_symbol = None
         self._live_quantity = None
+        self._holiday_checked = None   # date we last confirmed the exchange is open
+        # True once the opening range has been taken from the exchange's own 1-min
+        # candles. Per-second LTP samples miss intra-second highs/lows, so the
+        # tick-built range can be NARROWER than the one the backtest uses.
+        self._or_synced = False
+        self._or_sync_next = 0.0
+        self._last_opt_quote = (None, 0.0)   # (price, monotonic time) for paper fallback
 
         # Previous N trading day candles — fetched once and prepended to today's
         # data so the chart shows multi-day history (like TradingView).
@@ -65,6 +74,9 @@ class TradingEngine:
                         Trade.user_id    == self.user_id,
                         Trade.date       == today,
                         Trade.trade_mode == mode_str,
+                        # Options ORB only — equity strategies save LONG/SHORT
+                        # and must not block the options engine.
+                        Trade.position_type.in_(("CALL", "PUT")),
                     )
                     .first()
                 )
@@ -268,34 +280,263 @@ class TradingEngine:
         logger.info("BACKTEST mode active — waiting for historical date selection.")
         self.state.status = "Select a date to run backtest"
 
+    # ── Day-spanning lifecycle ────────────────────────────────────────────────
+
+    def _new_session(self):
+        """Clear yesterday's per-day state so a fresh opening range can form.
+        User-facing controls (trades_enabled, direction, balance) are kept."""
+        st, strat = self.state, self.strategy
+        st.or_high = st.or_low = st.current_high = st.current_low = 0.0
+        st.position_type = "NONE"
+        st.entry_nifty_px = st.exit_nifty_px = st.entry_prem = st.exit_prem = 0.0
+        st.gross_pnl = st.total_charges = st.net_pnl = st.pnl = 0.0
+        st.brokerage_breakdown = {}
+        st.live_pnl = st.live_option_price = st.target_prem = 0.0
+        st.option_prices, st.markers, st.option_markers = [], [], []
+        st.option_label = st.option_expiry = st.exit_reason = st.option_chart_date = ""
+        st.option_token = 0
+        st.used_real_options = False
+        st.live_nifty_candle = None
+        strat.in_position = False
+        strat.has_traded = False
+        strat.strike = strat.target_prem = strat.initial_sl_px = strat._expiry_date = None
+        self._live_symbol = self._live_quantity = None
+        self._holiday_checked = None
+        self._or_synced = False
+        self._or_sync_next = 0.0
+        self._last_opt_quote = (None, 0.0)
+
+    def _idle_until_next_session(self, real_money: bool) -> bool:
+        """Park until the next trading session opens, then reset day state.
+        Returns False if the engine was stopped while waiting."""
+        since = _now().date()
+        while not self._stopped():
+            now = _now()
+            if (now.date() > since and is_trading_day(now.date())
+                    and now.time() >= datetime.time(9, 14)):
+                self._new_session()
+                self.state.logs.append(f"[{now:%H:%M:%S}] New session — engine re-armed")
+                return True
+            self._stop_event.wait(30)
+        return False
+
+    def _exchange_closed_today(self) -> bool:
+        """True only if the broker answers successfully with ZERO opening candles
+        on a weekday — i.e. an exchange holiday missing from the calendar file."""
+        today = _now().date()
+        try:
+            recs = self.broker.get_historical_data(
+                self.config.index_token, f"{today} 09:15:00", f"{today} 09:25:00", "minute")
+            return isinstance(recs, list) and len(recs) == 0
+        except Exception:
+            return False
+
+    def _begin_session(self, real_money: bool) -> bool:
+        """Chart + opening-range setup for a new session. False if it cannot start."""
+        self.fetch_chart_data()
+        try:
+            self._backfill_session(real_money=real_money)
+        except RuntimeError as exc:
+            self.state.trades_enabled = False
+            self.state.status = str(exc)
+            return False
+        return True
+
+    def _persist_position(self, real_money: bool):
+        st, strat = self.state, self.strategy
+        entry_ts = st.markers[-1]["time"] if st.markers else None
+        save_open_position(
+            self.user_id, "OPTIONS", None, "LIVE" if real_money else "PAPER",
+            self._live_symbol or st.option_label, st.position_type,
+            self._live_quantity or self.config.qty, st.entry_prem,
+            stop_px=strat.initial_sl_px, target_px=strat.target_prem,
+            entry_time=(datetime.datetime.fromtimestamp(entry_ts, tz=_IST).replace(tzinfo=None)
+                        if entry_ts else None),
+            trading_day=_now().date(),
+            extra=dict(strike=strat.strike,
+                       expiry_date=str(strat._expiry_date) if strat._expiry_date else None,
+                       entry_nifty_px=st.entry_nifty_px, option_label=st.option_label,
+                       option_expiry=st.option_expiry, or_high=st.or_high, or_low=st.or_low,
+                       live_symbol=self._live_symbol, live_quantity=self._live_quantity))
+
+    def _restore_open_position(self, real_money: bool) -> bool:
+        """Resume managing an options position that was open at shutdown. LIVE
+        positions are verified against Kite; unexplained state blocks execution."""
+        mode = "LIVE" if real_money else "PAPER"
+        rec = load_open_position(self.user_id, "OPTIONS", None, mode)
+        if not rec:
+            return False
+        st, strat = self.state, self.strategy
+        if rec["trading_day"] != _now().date():
+            clear_open_position(self.user_id, "OPTIONS", None, mode)
+            msg = (f"A {rec['direction']} {rec['symbol']} position from {rec['trading_day']} "
+                   f"was not closed by the app. Check Kite/trade history.")
+            st.logs.append("⚠ " + msg)
+            send_trade_alert("⚠️ " + msg)
+            return False
+        ex = rec["extra"]
+        live_qty = ex.get("live_quantity") or rec["quantity"]
+        if real_money:
+            try:
+                net = self.broker.kite.positions().get("net") or []
+                held = sum(p.get("quantity", 0) for p in net if p.get("tradingsymbol") == rec["symbol"])
+            except Exception as exc:
+                self.execution_blocked = True
+                st.trades_enabled = False
+                st.status = "Cannot verify broker position — execution paused"
+                st.logs.append(f"⚠ Position check failed on restart: {str(exc)[:100]}")
+                strat.in_position = strat.has_traded = True
+                return True
+            if held == 0:
+                clear_open_position(self.user_id, "OPTIONS", None, mode)
+                strat.has_traded = True
+                msg = (f"The {rec['symbol']} position is no longer open at the broker (closed in "
+                       f"Kite or squared off). Its P&L was not recorded — check Kite.")
+                st.logs.append("⚠ " + msg)
+                send_trade_alert("⚠️ " + msg)
+                return False
+            if held != live_qty:
+                self.execution_blocked = True
+                st.trades_enabled = False
+                st.status = "Position mismatch — execution paused"
+                st.logs.append(f"⚠ Broker shows {held} of {rec['symbol']}, app expected {live_qty}.")
+                strat.in_position = strat.has_traded = True
+                return True
+            self._live_symbol, self._live_quantity = rec["symbol"], live_qty
+        # ── rebuild strategy + state ─────────────────────────────────────────
+        strat.in_position = strat.has_traded = True
+        strat.strike = ex.get("strike")
+        strat.target_prem = rec["target_px"]
+        strat.initial_sl_px = rec["stop_px"]
+        if ex.get("expiry_date"):
+            strat._expiry_date = datetime.date.fromisoformat(ex["expiry_date"])
+        st.position_type = rec["direction"]
+        st.entry_prem = rec["entry_price"]
+        st.target_prem = rec["target_px"] or 0.0
+        st.entry_nifty_px = ex.get("entry_nifty_px") or 0.0
+        st.option_label = ex.get("option_label", "")
+        st.option_expiry = ex.get("option_expiry", "")
+        if ex.get("or_high") and ex.get("or_low"):
+            st.or_high, st.or_low = ex["or_high"], ex["or_low"]
+        # Trailing stop depends on the whole day's swing, not just since restart.
+        try:
+            today = _now()
+            recs = self.broker.get_historical_data(
+                self.config.index_token, today.replace(hour=9, minute=15, second=0).strftime("%Y-%m-%d %H:%M:%S"),
+                today.strftime("%Y-%m-%d %H:%M:%S"), "minute")
+            for r in recs or []:
+                self.strategy._update_extremes(r["high"], r["low"])
+        except Exception as exc:
+            st.logs.append(f"⚠ Could not rebuild the day's range after restart: {str(exc)[:80]}")
+        if rec["entry_time"]:
+            ts = int(rec["entry_time"].replace(tzinfo=_IST).timestamp())
+            color = "#2962FF" if rec["direction"] == "CALL" else "#F23645"
+            shape = "arrowUp" if rec["direction"] == "CALL" else "arrowDown"
+            pos = "belowBar" if rec["direction"] == "CALL" else "aboveBar"
+            st.markers.append({"time": ts, "position": pos, "color": color, "shape": shape,
+                               "text": f"BUY {rec['direction']} @ ₹{st.entry_nifty_px:.0f}"})
+            st.option_markers.append({"time": (ts // 60) * 60, "position": pos, "color": color,
+                                      "shape": shape, "text": f"BUY {rec['direction']} @ ₹{st.entry_prem:.0f}"})
+        if strat.strike and ex.get("option_label"):
+            threading.Thread(
+                target=self._backfill_option_chart,
+                args=(strat.strike, "CE" if rec["direction"] == "CALL" else "PE", _now().date()),
+                daemon=True).start()
+        msg = (f"Resumed open {rec['direction']} {st.option_label} @ ₹{st.entry_prem:.2f} "
+               f"after a restart ({mode}).")
+        st.logs.append("🔄 " + msg)
+        send_trade_alert("🔄 " + msg)
+        return True
+
     def _backfill_session(self, real_money=False):
-        """Warm the opening range only; Paper and Live never replay entries."""
+        """Rebuild the session so far from completed 1-min candles: the opening
+        range, the day's high/low (the Fibonacci trail is anchored on it) and
+        whether a breakout has ALREADY happened. Paper and Live never replay
+        entries, and a stale breakout is never traded late."""
         now = _now()
+        cfg = self.config
         start = now.replace(hour=9, minute=15, second=0, microsecond=0)
-        end = min(now.replace(second=0, microsecond=0),
-                  now.replace(hour=self.config.or_end_time.hour,
-                              minute=self.config.or_end_time.minute, second=0, microsecond=0))
-        if end <= start:
+        or_end = now.replace(hour=cfg.or_end_time.hour, minute=cfg.or_end_time.minute,
+                             second=0, microsecond=0)
+        cut = now.replace(second=0, microsecond=0)        # current minute is still forming
+        if cut <= start:
             return
         mode = 'Live' if real_money else 'Paper'
         try:
             records = self.broker.get_historical_data(
-                self.config.index_token, start.strftime('%Y-%m-%d %H:%M:%S'),
-                end.strftime('%Y-%m-%d %H:%M:%S'), 'minute')
+                cfg.index_token, start.strftime('%Y-%m-%d %H:%M:%S'),
+                cut.strftime('%Y-%m-%d %H:%M:%S'), 'minute')
         except Exception as exc:
             raise RuntimeError(f'Opening range history unavailable. {mode} engine remains paused.') from exc
+        done = [r for r in records if start.timestamp() <= r['date'].timestamp() < cut.timestamp()]
+        or_stop = min(cut, or_end)
         expected = {int((start + datetime.timedelta(minutes=i)).timestamp())
-                    for i in range(int((end-start).total_seconds() // 60))}
-        opening = [r for r in records if int(r['date'].timestamp()) in expected]
-        if not expected.issubset({int(r['date'].timestamp()) for r in opening}):
+                    for i in range(int((or_stop - start).total_seconds() // 60))}
+        have = {int(r['date'].timestamp()) for r in done}
+        if not expected.issubset(have):
             raise RuntimeError(f'Opening range history is incomplete. {mode} engine remains paused.')
-        for row in opening:
+        direction = (getattr(self.state, 'trade_direction', 'BOTH') or 'BOTH').upper()
+        entry_end = now.replace(hour=cfg.entry_end_time.hour, minute=cfg.entry_end_time.minute,
+                                second=0, microsecond=0)
+        for row in sorted(done, key=lambda r: r['date'].timestamp()):
             self.strategy._update_extremes(row['high'], row['low'])
-            self.strategy._update_or(row['high'], row['low'])
+            if row['date'].timestamp() < or_end.timestamp():
+                self.strategy._update_or(row['high'], row['low'])
+        if cut >= or_end:
+            self._or_synced = True
         self.state.logs.append(
             f'[{now:%H:%M:%S}] Opening range restored: '
             f'{self.state.or_low:.2f}–{self.state.or_high:.2f}. '
             'Earlier signals were not traded; watching new prices.')
+        # A breakout that already printed is the day's trade — the backtest would
+        # have taken it at that time. Entering later at a worse price is not the
+        # strategy, so a late start stands down instead.
+        if (not self.strategy.has_traded and self.state.or_high > 0 and self.state.or_low > 0):
+            for row in done:
+                if not (or_end.timestamp() <= row['date'].timestamp() <= entry_end.timestamp()):
+                    continue
+                if ((row['high'] > self.state.or_high and direction != 'PUT')
+                        or (row['low'] < self.state.or_low and direction != 'CALL')):
+                    self.strategy.has_traded = True
+                    msg = (f"Breakout already happened at {row['date'].astimezone(_IST):%H:%M} before the engine was "
+                           f"watching — that day's ORB trade is treated as missed (no late entry).")
+                    self.state.logs.append(f'[{now:%H:%M:%S}] ⏭ ' + msg)
+                    self.state.status = 'Breakout already occurred — no trade today'
+                    break
+
+    def _sync_opening_range(self, now_dt) -> bool:
+        """Replace the tick-sampled opening range by the exchange candles'. Returns
+        True once verified; entries are held until then."""
+        if time.monotonic() < self._or_sync_next:
+            return False
+        self._or_sync_next = time.monotonic() + 3
+        cfg = self.config
+        start = now_dt.replace(hour=9, minute=15, second=0, microsecond=0)
+        or_end = now_dt.replace(hour=cfg.or_end_time.hour, minute=cfg.or_end_time.minute,
+                               second=0, microsecond=0)
+        try:
+            records = self.broker.get_historical_data(
+                cfg.index_token, start.strftime('%Y-%m-%d %H:%M:%S'),
+                or_end.strftime('%Y-%m-%d %H:%M:%S'), 'minute')
+        except Exception as exc:
+            logger.warning(f'Opening range sync failed: {exc}')
+            return False
+        window = [r for r in records if start.timestamp() <= r['date'].timestamp() < or_end.timestamp()]
+        expected = int((or_end - start).total_seconds() // 60)
+        if len({int(r['date'].timestamp()) for r in window}) < expected:
+            return False
+        ticks = (self.state.or_low, self.state.or_high)
+        # Candles are authoritative: replace, not merge, so a bad tick cannot widen it.
+        self.state.or_high = max(r['high'] for r in window)
+        self.state.or_low = min(r['low'] for r in window)
+        for r in window:
+            self.strategy._update_extremes(r['high'], r['low'])
+        self._or_synced = True
+        self.state.logs.append(
+            f'[{now_dt:%H:%M:%S}] Opening range verified from exchange candles: '
+            f'{self.state.or_low:.2f}–{self.state.or_high:.2f} '
+            f'(live ticks had {ticks[0]:.2f}–{ticks[1]:.2f}).')
+        return True
 
     def _fetch_balance(self, real_money: bool):
         """Fetch real funds (LIVE) or keep a paper-mode simulated balance."""
@@ -470,6 +711,7 @@ class TradingEngine:
                             TradeModel.user_id    == self.user_id,
                             TradeModel.date       == today,
                             TradeModel.trade_mode == mode_str,
+                            TradeModel.position_type.in_(("CALL", "PUT")),
                         )
                         .first()
                     )
@@ -487,7 +729,9 @@ class TradingEngine:
                     db.close()
             except Exception as e:
                 logger.warning(f"State restore from DB trade failed: {e}")
-            return
+            # Stay alive: wait for the next session instead of ending the thread.
+            if not self._idle_until_next_session(real_money):
+                return
 
         self.fetch_chart_data()
         self._fetch_balance(real_money)
@@ -511,11 +755,27 @@ class TradingEngine:
             self.state.status = str(exc)
             return
 
+        self._restore_open_position(real_money)
         balance_tick = 0   # refresh balance every 60s
 
         while not self._stopped():
             now_dt = _now()
             t = now_dt.time()
+
+            # ── Closed market / finished day: park until the next session ────
+            if not self.strategy.in_position and not self.execution_blocked:
+                closed = not is_trading_day(now_dt.date()) or t > datetime.time(15, 35)
+                if (not closed and t >= datetime.time(9, 25) and not self.strategy.has_traded
+                        and self._holiday_checked != now_dt.date()):
+                    self._holiday_checked = now_dt.date()
+                    closed = self._exchange_closed_today()
+                if closed:
+                    self.state.status = "Market closed — resumes next session"
+                    if not self._idle_until_next_session(real_money):
+                        break
+                    if not self._begin_session(real_money):
+                        return
+                    continue
 
             if t < datetime.time(9, 15):
                 self.state.status = "Awaiting Market Open"
@@ -527,6 +787,8 @@ class TradingEngine:
                     self._stop_event.wait(2)
                     continue
                 ltp = self.broker.get_ltp(self.config.index_symbol)
+                self._feed_down_since = None
+                self._feed_alerted = False
                 unix_time = int(now_dt.timestamp())
 
                 # ── Build live NIFTY candle (tick-by-tick) ───────────────────
@@ -563,6 +825,15 @@ class TradingEngine:
                             logger.warning('Live option quote unavailable; target checks suspended, underlying stops remain active.')
                     else:
                         real_opt_price = self.broker.get_option_ltp(self.strategy.strike, suffix)
+                        if real_opt_price:
+                            self._last_opt_quote = (real_opt_price, time.monotonic())
+                        else:
+                            # A failed quote must not turn a real-priced paper trade
+                            # into a Black-Scholes exit. Reuse the last real price
+                            # for up to 2 minutes.
+                            last, seen = self._last_opt_quote
+                            if last and time.monotonic() - seen <= 120:
+                                real_opt_price = last
                     if real_opt_price:
                         self.state.live_option_price = real_opt_price
                         # Unrealised P&L = (current_ltp - entry) × qty − estimated charges
@@ -584,6 +855,17 @@ class TradingEngine:
                     self.state.live_option_price  = 0.0
                     self.state.status = f"Watching | LTP: {ltp}"
 
+                # ── Opening range must come from exchange candles ───────────
+                # Entries are held until the range is verified; without this the
+                # live range (built from 1-second samples) can be narrower than
+                # the backtest's and trigger a breakout the backtest never saw.
+                if (not self._or_synced and not self.strategy.in_position
+                        and not self.strategy.has_traded and t >= self.config.or_end_time):
+                    if not self._sync_opening_range(now_dt):
+                        self.state.status = "Verifying opening range from exchange candles…"
+                        time.sleep(1)
+                        continue
+
                 # ── Manual override (one-shot from the dashboard) ────────────
                 manual = getattr(self.state, "manual_action", "")
                 signal = None
@@ -602,6 +884,7 @@ class TradingEngine:
                         else:
                             self.state.logs.append('ORB entry skipped: entry window, range breakout, direction or daily trade limit not satisfied.')
 
+                from_manual = signal is not None
                 if signal is None:
                     signal = self.strategy.process_tick(
                         unix_time, t, ltp, ltp, ltp, ltp, real_opt_price
@@ -618,6 +901,14 @@ class TradingEngine:
                         f"— Take Trades is OFF, signal skipped"
                     )
                     self._undo_entry()
+                    if not from_manual:
+                        # The breakout printed while trading was off. Entering
+                        # later, at a worse price, is not the backtested trade.
+                        self.strategy.has_traded = True
+                        self.state.logs.append(
+                            f"[{t_str}] ⏭ Breakout missed while Take Trades was OFF — "
+                            f"no late entry today")
+                        self.state.status = "Breakout missed (trading was off) — no trade today"
                     signal = None
 
                 if signal:
@@ -625,6 +916,8 @@ class TradingEngine:
                     if signal["action"] == "SELL" and executed is not False:
                         self.state.live_pnl         = 0.0
                         self.state.live_option_price = 0.0
+                        clear_open_position(self.user_id, "OPTIONS", None,
+                                            "LIVE" if real_money else "PAPER")
                         self._save_trade("LIVE" if real_money else "PAPER")
                         # ── Phone alert: position closed ──────────────────
                         _pnl  = self.state.net_pnl
@@ -650,8 +943,13 @@ class TradingEngine:
                         # dashboard reflects the updated funds without waiting 60s
                         self._fetch_balance(real_money)
                         balance_tick = 0
-                        logger.info("Trade complete. Shutting down engine.")
-                        break
+                        logger.info("Trade complete. Idling until the next session.")
+                        self.state.status = "Trade done for today — resumes next session"
+                        if not self._idle_until_next_session(real_money):
+                            break
+                        if not self._begin_session(real_money):
+                            return
+                        continue
 
                 # Refresh the NIFTY chart every 15 s during market hours only.
                 # Post-close the candles are static — polling outside 09:15–15:35
@@ -664,6 +962,21 @@ class TradingEngine:
 
             except Exception as e:
                 logger.error(f"Network error: {e}")
+                # While holding a position the stop is only as good as the price
+                # feed. Tell the user once if the feed stays down.
+                if self.strategy.in_position:
+                    since = getattr(self, '_feed_down_since', None)
+                    if since is None:
+                        self._feed_down_since = time.monotonic()
+                    elif time.monotonic() - since >= 30 and not getattr(self, '_feed_alerted', False):
+                        self._feed_alerted = True
+                        msg = (f"Price feed down for 30s+ while holding {self.state.option_label}. "
+                               f"Stops are NOT being monitored — check Kite.")
+                        self.state.logs.append(f"[{_now():%H:%M:%S}] 🚨 {msg}")
+                        send_trade_alert("🚨 " + msg)
+                else:
+                    self._feed_down_since = None
+                    self._feed_alerted = False
                 time.sleep(2)
 
     def _backfill_option_chart(self, strike: int, opt_type: str,
@@ -767,6 +1080,7 @@ class TradingEngine:
                         Trade.user_id    == self.user_id,
                         Trade.date       == _now().date(),
                         Trade.trade_mode == ("LIVE" if real_money else "PAPER"),
+                        Trade.position_type.in_(("CALL", "PUT")),   # options only
                     )
                     .scalar()
                 )
@@ -834,6 +1148,11 @@ class TradingEngine:
             self.state.trades_enabled = False
             self.state.status = 'Order needs review in Kite — execution paused'
             self.state.logs.append('[--:--:--] ' + self.state.status)
+            send_trade_alert(
+                f"🚨 <b>LIVE {signal['action']} order needs review in Kite</b>\n"
+                f"{self._live_symbol or self.state.option_label}: the app could not confirm the order. "
+                f"Execution is paused — check Kite positions and orders now."
+                + (" The position may still be OPEN." if signal['action'] == 'SELL' else ""))
             if signal['action'] == 'SELL':
                 self.strategy.in_position = True
                 self.state.exit_prem = 0.0
@@ -986,6 +1305,21 @@ class TradingEngine:
                     )
                     self._undo_entry()
                     raise RuntimeError('Option contract could not be resolved.')
+                # A quantity that is not a whole number of the broker's CURRENT lot
+                # size would be rejected AFTER an incident record is written,
+                # freezing all execution until reconciled. Refuse before that.
+                lot = self.broker.lot_size_for(sym)
+                if not lot or cfg.qty % lot:
+                    self._undo_entry()
+                    self.strategy.has_traded = True
+                    self.state.trades_enabled = False
+                    msg = (f"LIVE entry blocked: quantity {cfg.qty} is not a multiple of the "
+                           f"broker's lot size ({lot or 'unknown'}) for {sym}. "
+                           f"Update 'Contract lot size' in Settings, then re-enable trading.")
+                    self.state.logs.append(f"[{_now():%H:%M:%S}] 🛑 {msg}")
+                    self.state.status = 'Lot size mismatch — no order sent'
+                    send_trade_alert('🛑 ' + msg)
+                    return False
                 # ── MARKET ORDER (not limit) ──────────────────────────────────
                 from execution.order_safety import confirmed_order
                 fill = confirmed_order(self.broker, self.user_id, sym,
@@ -1003,6 +1337,8 @@ class TradingEngine:
                     logger.info(f"Real fill (BUY): ₹{fill:.2f} | Target updated: ₹{self.strategy.target_prem:.2f}")
                 # Refresh balance immediately after BUY so used margin shows up
                 self._fetch_balance(real_money=True)
+
+            self._persist_position(real_money)
 
             # ── Phone alert: position opened ─────────────────────────────────
             mode_tag = "🔴 LIVE" if real_money else "📋 Paper"

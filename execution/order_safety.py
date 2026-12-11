@@ -81,13 +81,41 @@ def has_exposure(ue):
                for e in getattr(ue, 'equity_engines', {}).values())
 
 
-def verify_flat_broker(broker):
-    """Reject fresh live starts when broker exposure is unknown or unmanaged."""
+def expected_positions(user_id):
+    """Broker positions the app itself recorded as open today (LIVE): symbol -> signed qty."""
+    import datetime
+    from db.models import OpenPosition
+    today = datetime.datetime.now(
+        datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
+    out = {}
+    with SessionLocal() as db:
+        for r in db.query(OpenPosition).filter(
+                OpenPosition.user_id == user_id, OpenPosition.mode == 'LIVE',
+                OpenPosition.trading_day == today):
+            sign = -1 if r.direction == 'SHORT' else 1
+            out[r.symbol] = out.get(r.symbol, 0) + sign * r.quantity
+    return out
+
+
+def verify_flat_broker(broker, expected=None):
+    """Reject live starts when broker exposure is unknown or unmanaged.
+
+    `expected` maps symbol -> net quantity the app itself opened today and will
+    resume managing; those exact positions are allowed, anything else is not.
+    """
+    expected = expected or {}
     positions = broker.kite.positions()
     orders = broker.kite.orders()
     if not isinstance(positions, dict) or not isinstance(positions.get('net'), list) or not isinstance(orders, list):
         raise ExecutionBlocked('Broker positions/orders could not be verified. Live start blocked.')
-    if any(not isinstance(p, dict) or 'quantity' not in p or p['quantity'] != 0 for p in positions['net']):
+    held = {}
+    for p in positions['net']:
+        if not isinstance(p, dict) or 'quantity' not in p:
+            raise ExecutionBlocked('Existing broker positions must be reviewed and closed before a fresh live start.')
+        if p['quantity'] != 0:
+            sym = p.get('tradingsymbol')
+            held[sym] = held.get(sym, 0) + p['quantity']
+    if any(expected.get(sym) != qty for sym, qty in held.items()):
         raise ExecutionBlocked('Existing broker positions must be reviewed and closed before a fresh live start.')
     if any(not isinstance(o, dict) or o.get('status') not in {'COMPLETE', 'CANCELLED', 'REJECTED'} for o in orders):
         raise ExecutionBlocked('Pending broker orders must be resolved before a fresh live start.')

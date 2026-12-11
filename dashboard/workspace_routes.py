@@ -21,7 +21,9 @@ def chart_workspace():
                 return jsonify(ok=True, workspace=json.loads(row.payload), saved=True)
             panes = [{'symbol': '', 'interval': 'day'} for _ in range(4)]
             return jsonify(ok=True, saved=False, workspace={'count': 1, 'arrangement':'grid', 'days':'all', 'panes':panes})
-        value = request.get_json()
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict):
+            bad('Chart workspace must be an object.')
         if isinstance(value.get('count'), bool) or value.get('count') not in (1,2,4):
             bad('Choose one, two or four charts.')
         if value.get('arrangement') not in ('grid','stack') or isinstance(value.get('days'),bool) or value.get('days') not in (3,7,30,90,'all'):

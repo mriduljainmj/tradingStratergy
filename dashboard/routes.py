@@ -319,7 +319,7 @@ def manual_trade():
     if not ue.is_running:
         return jsonify({"ok": False, "error": "Engine not running — press Run first."}), 400
     if action == "exit":
-        if not ue.state.in_position:
+        if not (ue._engine and ue._engine.strategy.in_position):
             return jsonify(ok=False, error='There is no open position to close.'), 409
         ue.state.manual_action = "EXIT"
         return jsonify({"ok": True, "queued": "EXIT"})
@@ -595,6 +595,8 @@ def run_historical_backtest():
 @jwt_required()
 def run_backtest_optimize():
     ue   = _ue()
+    if ue.state.kite_auth_error or not ue.broker.kite.access_token:
+        return jsonify(ok=False, error='Connect Kite in Profile to load historical data for the optimizer.'), 409
     data = request.json or {}
 
     from_date_str = data.get("from_date", "")
@@ -688,7 +690,7 @@ def option_chart():
         return jsonify({"ok": False, "error": "type must be CE or PE"}), 400
     try:
         trade_date = (datetime.date.fromisoformat(date_str)
-                      if date_str else datetime.date.today())
+                      if date_str else datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date())
     except ValueError:
         return jsonify({"ok": False, "error": "Invalid date format"}), 400
 
@@ -981,7 +983,7 @@ def symbols_search():
         return jsonify(ok=False,error='limit must be between 1 and 100.'),400
     records,stale=catalog(_ue().broker)
     equities_only=request.args.get('equity')=='1'
-    candidates=records if equities_only else _INDICES+records
+    candidates=[r for r in records if r.get('segment', 'NSE') == 'NSE'] if equities_only else _INDICES+records
     matches={r['symbol']:r for r in candidates if not q or q in r['symbol'].upper() or q in r['name'].upper()}
     results=sorted(matches.values(),key=lambda r:(not r['symbol'].upper().startswith(q),r['symbol']))[:int(raw_limit)]
     return jsonify(ok=True,results=results,stale=stale,warning='Broker catalogue unavailable; showing saved instruments.' if stale else '')
@@ -1052,7 +1054,7 @@ def _chart_history_page(args, cached_only=False):
     except ValueError:
         return jsonify({"ok": False, "error": "Invalid date"}), 400
 
-    if not all_history and from_dt > to_dt:
+    if not all_history and not sessions and from_dt > to_dt:
         return jsonify(ok=False, error='Start date must not follow end date.'), 400
     history_floor = datetime.date(1970, 1, 1)
     next_to = None
@@ -1088,7 +1090,9 @@ def _chart_history_page(args, cached_only=False):
             if _nse_inst_cache["date"] != today_s or not _nse_inst_cache["data"]:
                 _nse_inst_cache = {"data": ue.broker.kite.instruments("NSE"), "date": today_s}
             for inst in _nse_inst_cache["data"]:
-                if inst.get("tradingsymbol") == symbol and inst.get("instrument_type") == "EQ":
+                if (inst.get("tradingsymbol", "").upper() == symbol
+                        and (inst.get("segment") == "INDICES"
+                             or (inst.get("segment") == "NSE" and inst.get("instrument_type") == "EQ"))):
                     token = inst["instrument_token"]
                     break
         except Exception as e:
@@ -1250,7 +1254,7 @@ def option_chain_nse():
         insts = ue.broker.get_nfo_instruments()
 
         # 3 — Filter NIFTY options
-        today      = datetime.date.today()
+        today      = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
         nifty_opts = [
             i for i in insts
             if i.get("name") == "NIFTY"

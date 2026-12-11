@@ -55,6 +55,11 @@ export class Auth {
     this.user.set(d.user);
     await this.router.navigateByUrl('/overview');
   }
+  setToken(token: string) {
+    this.token.set(token);
+    sessionStorage.setItem('axiom_token', token);
+    localStorage.removeItem('orb_token');
+  }
   clear() {
     this.user.set(null);
     this.token.set('');
@@ -84,8 +89,10 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
         auth.clear();
         void router.navigateByUrl('/login');
       }
-      return throwError(
-        () =>
+      return throwError(() =>
+        // Keep the HTTP status so callers can tell a definitive rejection (4xx)
+        // from an unknown outcome (network failure / 5xx).
+        Object.assign(
           new Error(
             error.error?.error ||
               error.error?.msg ||
@@ -93,6 +100,8 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
                 ? 'Cannot reach the server. Check your connection.'
                 : 'Request failed. Please try again.'),
           ),
+          { status: error.status },
+        ),
       );
     }),
   );

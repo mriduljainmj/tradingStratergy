@@ -221,6 +221,16 @@ class KiteBroker:
         _contract_cache[cache_key] = chosen
         return chosen
 
+    def lot_size_for(self, tradingsymbol: str) -> int:
+        """Current exchange lot size of an NFO contract (0 if unknown)."""
+        for inst in self.get_nfo_instruments():
+            if inst.get('tradingsymbol') == tradingsymbol:
+                try:
+                    return int(inst.get('lot_size') or 0)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
     def find_option_token(self, strike: int, option_type: str,
                           on_or_after: datetime.date) -> Optional[int]:
         """Return the instrument token for the nearest-expiry NIFTY option."""

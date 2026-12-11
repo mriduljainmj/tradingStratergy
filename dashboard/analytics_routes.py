@@ -149,7 +149,7 @@ def summary():
             q = q.filter(Trade.date >= datetime.date.fromisoformat(from_dt))
         if to_dt:
             q = q.filter(Trade.date <= datetime.date.fromisoformat(to_dt))
-        trades = q.order_by(Trade.date).all()
+        trades = q.order_by(Trade.date, Trade.id).all()
 
         if not trades:
             empty = _empty_summary()
@@ -178,12 +178,15 @@ def _compute_summary(trades: list) -> dict:
 
     # Max drawdown
     peak = cumulative = max_dd = 0
+    peak_at_max_dd = 0
     for p in pnls:
         cumulative += p
         peak = max(peak, cumulative)
-        max_dd = min(max_dd, cumulative - peak)
+        if cumulative - peak < max_dd:
+            max_dd, peak_at_max_dd = cumulative - peak, peak
 
-    max_dd_pct = round(max_dd / peak * 100, 2) if peak > 0 else 0
+    # % of the equity peak the worst drawdown fell from (not the final peak)
+    max_dd_pct = round(max_dd / peak_at_max_dd * 100, 2) if peak_at_max_dd > 0 else 0
 
     # Sharpe (annualised daily)
     daily: dict[datetime.date, float] = defaultdict(float)
@@ -283,7 +286,7 @@ def monthly():
                 q = q.filter(Trade.date <= datetime.date.fromisoformat(to_dt))
         except ValueError:
             return _bad("Dates must use YYYY-MM-DD format.")
-        trades = q.order_by(Trade.date).all()
+        trades = q.order_by(Trade.date, Trade.id).all()
 
         months: dict[str, dict] = defaultdict(lambda: {"trades":0,"wins":0,"net_pnl":0.0})
         for t in trades:
@@ -327,7 +330,7 @@ def compare():
                 q = q.filter(Trade.date >= datetime.date.fromisoformat(from_dt))
             if to_dt:
                 q = q.filter(Trade.date <= datetime.date.fromisoformat(to_dt))
-            trades = q.order_by(Trade.date).all()
+            trades = q.order_by(Trade.date, Trade.id).all()
             result[mode.lower()] = _compute_summary(trades) if trades else _empty_summary()
         return jsonify({"ok": True, "data": result})
     finally:
@@ -400,17 +403,14 @@ def _compute_insights(trades: list) -> dict:
             daily_map[t.date] += t.net_pnl
     daily_returns = list(daily_map.values())
 
-    risk_free_daily = 0.065 / 252   # 6.5% annualised
-
     sortino = 0.0
     var_95  = 0.0
     if len(daily_returns) > 1:
         mean_r  = sum(daily_returns) / len(daily_returns)
-        # Sortino: downside deviation only (returns below risk-free)
-        neg     = [r for r in daily_returns if r < risk_free_daily]
-        if neg:
-            down_dev = math.sqrt(sum((r - 0) ** 2 for r in neg) / len(neg))
-            sortino  = round((mean_r - risk_free_daily) / down_dev * math.sqrt(252), 2) if down_dev else 0.0
+        # Sortino on rupee P&L: target 0 (a % risk-free rate is meaningless for
+        # rupee amounts) and downside deviation over ALL days, per the definition.
+        down_dev = math.sqrt(sum(min(0.0, r) ** 2 for r in daily_returns) / len(daily_returns))
+        sortino  = round(mean_r / down_dev * math.sqrt(252), 2) if down_dev else 0.0
         # Historical VaR at 95% confidence (5th percentile of losses)
         sorted_r = sorted(daily_returns)
         idx      = max(0, int(len(sorted_r) * 0.05) - 1)
@@ -527,14 +527,8 @@ def _compute_insights(trades: list) -> dict:
             "win_rate":     round(len(yw) / len(yp) * 100, 1) if yp else 0,
             "avg_win":      round(sum(yw) / len(yw), 2) if yw else 0,
             "avg_loss":     round(sum(yl) / len(yl), 2) if yl else 0,
-            "bleed_pct":    round(yc / sum(p for p in yg if p > 0) * 100, 1) if yg > 0 else 0,
+            "bleed_pct":    round(yc / yg * 100, 1) if yg > 0 else 0.0,
         })
-    # fix bleed_pct per year (yg is a float, not iterable)
-    for row in yearly:
-        if row["gross_pnl"] > 0:
-            row["bleed_pct"] = round(row["charges"] / row["gross_pnl"] * 100, 1)
-        else:
-            row["bleed_pct"] = 0.0
 
     # ── 10. Auto Red Flags ────────────────────────────────────────────────────
     red_flags = []
@@ -791,7 +785,6 @@ def _detect_and_clean(raw):
       buy_price, sell_price, gross_pnl, charges, net_pnl
     """
     import pandas as pd
-    import numpy as np
 
     # Find the header row (first row where ≥3 cells contain alphabetic strings)
     header_row = 0
@@ -831,7 +824,7 @@ def _detect_and_clean(raw):
             out["gross_pnl"]    = pd.to_numeric(df[pnl_col], errors="coerce").fillna(0) if pnl_col else (out["sell_price"] - out["buy_price"]) * out["quantity"]
             out["charges"]      = pd.to_numeric(df[chg_col], errors="coerce").fillna(0) if chg_col else 0
             out["net_pnl"]      = out["gross_pnl"] - out["charges"]
-            out["position_type"] = np.where(out["gross_pnl"] >= 0, "CALL", "PUT")  # proxy
+            out["position_type"] = out["symbol"].map(_position_type_for_symbol)
             out = out.dropna(subset=["trade_date", "symbol"])
             return out
 
@@ -852,12 +845,18 @@ def _detect_and_clean(raw):
             buys  = df[df["_type"].str.contains("BUY",  na=False)].copy()
             sells = df[df["_type"].str.contains("SELL", na=False)].copy()
 
-            # Merge buy + sell on symbol + date (simple same-day pairing)
-            buys  = buys.rename(columns={"_px": "buy_price",  "_qty": "buy_qty"})
-            sells = sells.rename(columns={"_px": "sell_price", "_qty": "sell_qty"})
+            # Collapse each side to ONE row per symbol+date (quantity-weighted average
+            # price). Joining raw fills would multiply rows: 2 buys x 2 sells = 4 trades.
+            def _collapse(frame, price_name, qty_name):
+                frame = frame.assign(_val=frame["_px"] * frame["_qty"])
+                grouped = frame.groupby([sym_col, "_date"], as_index=False).agg(
+                    **{qty_name: ("_qty", "sum"), "_val": ("_val", "sum")})
+                grouped[price_name] = (grouped["_val"] / grouped[qty_name].where(grouped[qty_name] > 0)).fillna(0)
+                return grouped[[sym_col, "_date", price_name, qty_name]]
+
             merged = pd.merge(
-                buys[  [sym_col, "_date", "buy_price",  "buy_qty"]],
-                sells[ [sym_col, "_date", "sell_price", "sell_qty"]],
+                _collapse(buys,  "buy_price",  "buy_qty"),
+                _collapse(sells, "sell_price", "sell_qty"),
                 on=[sym_col, "_date"], how="inner",
             )
             merged["quantity"]  = merged[["buy_qty", "sell_qty"]].min(axis=1).astype(int)
@@ -867,12 +866,17 @@ def _detect_and_clean(raw):
             merged["trade_date"] = merged["_date"]
             merged["exit_date"]  = merged["_date"]
             merged["symbol"]     = merged[sym_col]
-            merged["position_type"] = "CALL"
+            merged["position_type"] = merged["symbol"].map(_position_type_for_symbol)
             return merged[["symbol", "trade_date", "exit_date", "quantity",
                             "buy_price", "sell_price", "gross_pnl", "charges",
                             "net_pnl", "position_type"]]
 
     return None
+
+
+def _position_type_for_symbol(symbol) -> str:
+    """CALL / PUT for option contracts, EQUITY otherwise — never a guess from P&L."""
+    return _parse_option_symbol(str(symbol))["option_type"]
 
 
 def _find_col(cols: list, candidates: list) -> str | None:
@@ -917,6 +921,14 @@ def _insert_imported_trades(df, uid: int) -> int:
                     if db.query(Trade.id).filter_by(user_id=uid, trade_mode='IMPORT',
                             date=trade_date, symbol=symbol, strategy_name=strategy_name).first():
                         continue
+                else:
+                    # Re-uploading the same file must not double the P&L.
+                    qty_val = int(row.get("quantity") or 0)
+                    if db.query(Trade.id).filter_by(
+                            user_id=uid, trade_mode='IMPORT', date=trade_date, symbol=symbol,
+                            quantity=qty_val, gross_pnl=gross, charges=chg,
+                            exit_reason="Console Import").first():
+                        continue
                 entry_dt = None if is_summary else datetime.datetime.combine(trade_date, datetime.time(9, 15))
                 exit_dt  = None if is_summary else datetime.datetime.combine(exit_date, datetime.time(15, 30))
 
@@ -958,6 +970,11 @@ def _insert_imported_trades(df, uid: int) -> int:
 # KITE TRADE SYNC  — fetch + save real executed trades from your Kite account
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _ist_today() -> datetime.date:
+    """Kite's 'today' is an IST day; a UTC server's date.today() lags it overnight."""
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
+
+
 def _get_broker_for_user(uid: int):
     """Return the KiteBroker for *uid* from the engine pool, or None."""
     try:
@@ -985,16 +1002,24 @@ def _parse_option_symbol(tradingsymbol: str) -> dict:
         opt_type   = "CALL" if m.group(2) == "CE" else "PUT"
         underlying = re.match(r'([A-Z]+)', ts).group(1) if ts else "NIFTY"
         return {"strike": strike, "option_type": opt_type, "underlying": underlying}
-    return {"strike": None, "option_type": "CALL", "underlying": ts}
+    return {"strike": None, "option_type": "EQUITY", "underlying": ts}
 
 
 def _compute_charges_for_trade(buy_val: float, sell_val: float,
-                                qty: int, cfg) -> float:
+                                qty: int, cfg, equity_product: str | None = None) -> float:
     """
-    Estimate total charges for one round-trip options trade using the same
-    formula as TradingEngine._handle_signal().
+    Estimate total charges for one round-trip. Options use the engine's formula;
+    cash equity (equity_product = 'MIS' | 'CNC') uses the equity schedule.
     """
     turnover   = buy_val + sell_val
+    if equity_product == "MIS":
+        from execution.equity_engine import equity_intraday_charges
+        return equity_intraday_charges(buy_val, sell_val)
+    if equity_product:   # delivery: no brokerage, STT on both legs
+        exch  = turnover * 0.0000297
+        sebi  = turnover * 0.000001
+        return round(turnover * 0.001 + exch + sebi + buy_val * 0.00015
+                     + (exch + sebi) * 0.18, 2)
     brokerage  = cfg.brokerage_per_order * 2
     stt        = sell_val * cfg.stt_pct
     exch       = turnover * cfg.exchange_charges_pct
@@ -1050,7 +1075,7 @@ def _match_kite_trades(raw_trades: list, cfg) -> list:
             if fill_dt:
                 s["sell_times"].append(fill_dt)
 
-    today   = datetime.date.today()
+    today   = _ist_today()
     results = []
 
     for sym, s in by_sym.items():
@@ -1064,13 +1089,16 @@ def _match_kite_trades(raw_trades: list, cfg) -> list:
         buy_val  = buy_avg  * matched_qty
         sell_val = sell_avg * matched_qty
         gross    = round((sell_avg - buy_avg) * matched_qty, 2)
-        charges  = _compute_charges_for_trade(buy_val, sell_val, matched_qty, cfg)
+        opt_info = _parse_option_symbol(sym)
+        is_equity = opt_info["option_type"] == "EQUITY"
+        charges  = _compute_charges_for_trade(
+            buy_val, sell_val, matched_qty, cfg,
+            equity_product=(s["product"] or "MIS") if is_equity else None)
         net      = round(gross - charges, 2)
 
+        # Long round trip: first buy opens it, LAST sell closes it.
         entry_time = min(s["buy_times"])  if s["buy_times"]  else None
-        exit_time  = min(s["sell_times"]) if s["sell_times"] else None
-
-        opt_info = _parse_option_symbol(sym)
+        exit_time  = max(s["sell_times"]) if s["sell_times"] else None
 
         results.append({
             "tradingsymbol": sym,
@@ -1176,7 +1204,7 @@ def kite_trades_sync():
                         "message": "No trades to sync — no fills today."})
 
     matched = _match_kite_trades(raw, broker.config)
-    today   = datetime.date.today()
+    today   = _ist_today()
     db      = SessionLocal()
     synced = skipped = 0
 
@@ -1184,12 +1212,17 @@ def kite_trades_sync():
         for t in matched:
             sym = t["tradingsymbol"]
 
-            # Check for existing record
-            existing = (
-                db.query(Trade)
-                .filter_by(user_id=uid, trade_mode="LIVE", date=today, symbol=sym)
-                .first()
-            )
+            # The engine already saved this trade (options under the underlying name
+            # e.g. "NIFTY", with strike + CALL/PUT). Match it too, or Kite sync
+            # would add a second LIVE row and double today's P&L and loss-cap.
+            existing = next((
+                tr for tr in db.query(Trade).filter_by(user_id=uid, trade_mode="LIVE", date=today).all()
+                if tr.symbol == sym
+                or (t["strike"] is not None and tr.strike == t["strike"]
+                    and tr.position_type == t["option_type"])
+            ), None)
+            carry_sid, carry_name = ((existing.strategy_id, existing.strategy_name)
+                                     if existing else (None, None))
 
             if existing and not overwrite:
                 skipped += 1
@@ -1222,6 +1255,8 @@ def kite_trades_sync():
                 exit_reason   = "Kite Sync",
                 or_high       = None,
                 or_low        = None,
+                strategy_id   = carry_sid,
+                strategy_name = carry_name,
             ))
             synced += 1
 

@@ -147,7 +147,8 @@ class UserEngine:
             raise RuntimeError('Existing engine exposure must be reconciled before restarting.')
         if mode == 'LIVE':
             from execution.order_safety import verify_flat_broker
-            verify_flat_broker(self.broker)
+            from execution.order_safety import expected_positions
+            verify_flat_broker(self.broker, expected_positions(self.user_id))
         self._stop_main()
         self.state.app_mode = mode
         self._engine = TradingEngine(

@@ -85,6 +85,9 @@ def reconcile():
                 if isinstance(attempt, ManualEquityOrder):
                     attempt.active_user = None
                     attempt.message = 'Operator reconciled against a flat broker account; review Kite fills before a new order.'
+            # The broker was verified flat, so no recorded position can still be open.
+            from db.models import OpenPosition
+            db.query(OpenPosition).filter(OpenPosition.user_id == uid).delete()
             db.commit()
         ue.equity_engines.clear()
         ue._engine = None

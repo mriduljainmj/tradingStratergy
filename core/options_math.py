@@ -50,6 +50,13 @@ _NSE_HOLIDAYS: frozenset = frozenset([
 ])
 
 
+def _all_holidays() -> frozenset:
+    """Built-in list plus config/market_holidays.json and MARKET_HOLIDAYS — the
+    same set the engines use, so expiry choice and trading-day checks agree."""
+    from core import market_calendar
+    return _NSE_HOLIDAYS | market_calendar.holidays()
+
+
 class OptionsMath:
     @staticmethod
     def _ncdf(x: float) -> float:
@@ -102,7 +109,7 @@ class OptionsMath:
     @staticmethod
     def is_trading_day(date: datetime.date) -> bool:
         """Return True if date is a weekday and not an NSE exchange holiday."""
-        return date.weekday() < 5 and date not in _NSE_HOLIDAYS
+        return date.weekday() < 5 and date not in _all_holidays()
 
     @staticmethod
     def get_atm_strike(ltp: float, strike_spacing: int = 100) -> int:
@@ -133,8 +140,9 @@ class OptionsMath:
 
         # Advance by 7 days (next Tuesday) until we land on a non-holiday.
         # Guard loop (max 8 tries = 8 weeks) in case of unusually dense holidays.
+        holidays = _all_holidays()
         for _ in range(8):
-            if expiry not in _NSE_HOLIDAYS:
+            if expiry not in holidays:
                 break
             expiry += datetime.timedelta(days=7)
 

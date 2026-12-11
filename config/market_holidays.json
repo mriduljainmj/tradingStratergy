@@ -1,0 +1,14 @@
+{
+  "_comment": "Extra NSE trading holidays (YYYY-MM-DD), merged with the built-in 2025-2026 list in core/options_math.py. 2027 below has ONLY the fixed-date / Easter-based holidays that fall on weekdays; ADD the lunar and festival ones (Holi, Ram Navami, Eid, Mahavir Jayanti, Bakri Id, Muharram, Ganesh Chaturthi, Dussehra, Diwali, Guru Nanak Jayanti, ...) from the official NSE circular. A missing holiday on a Tuesday makes the weekly-expiry guess wrong; engines also auto-detect a closed day when the exchange returns no candles.",
+  "dates": [
+    "2026-01-26",
+    "2026-04-03",
+    "2026-04-14",
+    "2026-05-01",
+    "2026-10-02",
+    "2026-12-25",
+    "2027-01-26",
+    "2027-03-26",
+    "2027-04-14"
+  ]
+}

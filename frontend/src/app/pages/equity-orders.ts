@@ -878,11 +878,20 @@ export class EquityOrders implements OnInit, OnDestroy {
       this.originFocus?.focus();
       if (out.state === 'submitted' && r.action === 'place') this.ticket.quantity = 1;
     } catch (e) {
-      // Keep the SAME signed request: retrying it can only retrieve the original outcome.
       this.error.set(message(e));
-      this.result.set(
-        'Response unconfirmed. Refresh orders before doing anything else. This review retains the same request reference to prevent duplicate submission.',
-      );
+      const status = (e as { status?: number }).status ?? 0;
+      if (status >= 400 && status < 500) {
+        // Definitive rejection before anything reached the broker (e.g. review
+        // expired): close the stale review so the order can be reviewed again.
+        this.review.set(null);
+        this.originFocus?.focus();
+      } else {
+        // Outcome unknown. Keep the SAME signed request: retrying it can only
+        // retrieve the original outcome, never place a duplicate.
+        this.result.set(
+          'Response unconfirmed. Refresh orders before doing anything else. This review retains the same request reference to prevent duplicate submission.',
+        );
+      }
     } finally {
       this.busy.set(false);
       await this.refresh();

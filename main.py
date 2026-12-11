@@ -40,6 +40,26 @@ def _restore_all_active_users():
             engine_pool.get_or_create(user.id, (user.kite_api_key_stored or '').strip() or os.getenv('KITE_API_KEY', ''))
 
 
+def _warn_open_live_positions():
+    """LIVE trading never auto-starts, so a position left open across a restart
+    is unmanaged until the user restarts LIVE. Say so loudly instead of silently."""
+    try:
+        import datetime
+        from db.models import OpenPosition
+        from execution.notify import send_trade_alert
+        today = datetime.datetime.now(tz=_IST).date()
+        with SessionLocal() as db:
+            rows = db.query(OpenPosition).filter(
+                OpenPosition.mode == 'LIVE', OpenPosition.trading_day == today).all()
+        for r in rows:
+            msg = (f"Server restarted with an open LIVE {r.direction} {r.symbol} ×{r.quantity}. "
+                   f"It is NOT being managed (no stop/target) until you open the app and start LIVE.")
+            logger.warning(msg)
+            send_trade_alert("🚨 " + msg)
+    except Exception:
+        logger.exception("Could not check for open LIVE positions")
+
+
 def _start_keepalive():
     """
     Prevent Render (and similar PaaS platforms) from spinning the server down
@@ -81,6 +101,7 @@ def main():
 
     # Restore all users with valid today tokens
     _restore_all_active_users()
+    _warn_open_live_positions()
 
     # Start the keep-alive pinger (no-op on local dev)
     _start_keepalive()

@@ -295,10 +295,12 @@ export class Profile implements OnInit {
   }
   password() {
     void this.act(async () => {
-      await this.api.post('/auth/profile', {
+      const d = await this.api.post('/auth/profile', {
         old_password: this.oldPassword,
         new_password: this.newPassword,
       });
+      // The server revoked every older token; keep this session signed in.
+      if (d.token) this.auth.setToken(d.token);
       this.oldPassword = '';
       this.newPassword = '';
     }, 'Password updated.');

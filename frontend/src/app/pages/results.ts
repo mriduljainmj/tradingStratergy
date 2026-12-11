@@ -254,7 +254,9 @@ export class Results implements OnInit {
       this.error.set(message(e));
     }
   }
+  private loadRequest = 0;
   async load() {
+    const request = ++this.loadRequest;
     this.busy.set(true);
     this.error.set('');
     this.comparison.set(null);
@@ -265,15 +267,17 @@ export class Results implements OnInit {
         this.api.get('/analytics/monthly' + this.params()),
         this.api.get('/trades' + this.params({ page: this.page(), per_page: 20 })),
       ]);
+      // A slower, older request must not overwrite the results of a newer filter.
+      if (request !== this.loadRequest) return;
       this.summary.set(s);
       this.curve.set(c.data.map((r: any) => ({ time: r.time, value: r.cumulative_pnl })));
       this.monthly.set(m.data);
       this.trades.set(t.trades);
       this.total.set(t.total);
     } catch (e) {
-      this.error.set(message(e));
+      if (request === this.loadRequest) this.error.set(message(e));
     } finally {
-      this.busy.set(false);
+      if (request === this.loadRequest) this.busy.set(false);
     }
   }
   clear() {

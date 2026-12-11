@@ -2,6 +2,7 @@ import datetime
 import logging
 
 from config.settings import TradingConfig
+from core.market_calendar import is_trading_day
 from core.options_math import OptionsMath
 from core.state import BotState
 from core.strategy import ORBStrategy
@@ -119,7 +120,8 @@ class HistoricalBacktester:
                     ts_min = (int(r["date"].timestamp()) // 60) * 60
                     opt_map[ts_min] = r["close"]
                 r_state, r_strategy = self._simulate_day(records, direction, opt_map)
-                if r_state.position_type != "NONE":
+                if (r_state.position_type != "NONE"
+                        and not getattr(r_strategy, "_entry_real_missing", False)):
                     state, strategy = r_state, r_strategy
                     state.used_real_options = True
                     self._load_real_option_chart(
@@ -208,10 +210,21 @@ class HistoricalBacktester:
                     r["open"], r["high"], r["low"], r["close"],
                     real_opt,
                 )
-                if signal and signal["action"] == "BUY" and real_opt is not None:
+                if signal and signal["action"] == "BUY" and opt_map is not None:
+                    # Entry is priced on the option candle of the entry minute (or
+                    # the one before) — never the NEXT minute, which would peek
+                    # into the future. If neither exists the whole day is left on
+                    # Black-Scholes: mixing a modelled entry with real exit prices
+                    # produces meaningless P&L.
+                    entry_real = opt_map.get(ts_min) or opt_map.get(ts_min - 60)
+                    if entry_real is None:
+                        strategy._entry_real_missing = True
+                if signal and signal["action"] == "BUY" and real_opt is not None \
+                        and not getattr(strategy, "_entry_real_missing", False):
                     # Same override the live engine applies at entry: the real
                     # market price replaces the BS estimate and the target is
                     # re-anchored to the real fill (plus entry slippage).
+                    real_opt = entry_real
                     ep = round(real_opt * (1 + getattr(cfg, "slippage_pct", 0.0)), 2)
                     state.entry_prem     = ep
                     strategy.target_prem = round(ep + cfg.target_pts, 2)
@@ -340,7 +353,7 @@ class HistoricalBacktester:
         trading_days = []
         cur = from_date
         while cur <= to_date:
-            if cur.weekday() < 5:
+            if is_trading_day(cur):
                 trading_days.append(cur)
             cur += datetime.timedelta(days=1)
 
@@ -466,7 +479,7 @@ class HistoricalBacktester:
         daily   = []
         current = from_date
         while current <= to_date:
-            if current.weekday() < 5:          # skip weekends
+            if is_trading_day(current):        # skip weekends and exchange holidays
                 result = self.run_day(current, direction=direction)
                 if "error" not in result:
                     daily.append(result)

@@ -153,6 +153,9 @@ class ORBStrategy:
         h, l = self.state.current_high, self.state.current_low
         rng = h - l
         triggered, exit_prem = None, None
+        # NIFTY level at which a triggered stop actually fills. A bar that OPENS
+        # beyond the stop gaps through it, so the fill is the open, not the stop.
+        stop_fill_px = None
         slip = getattr(cfg, "slippage_pct", 0.0)
 
         if is_call:
@@ -163,11 +166,12 @@ class ORBStrategy:
                     stop_px, stop_label = trail, "Trailing SL Hit"
             if stop_px is not None and tick_low <= stop_px:
                 triggered = stop_label
+                stop_fill_px = min(stop_px, tick_open)
                 # Fill price: real LTP when we have live data; otherwise the
                 # option value AT the stop level (a market order fires the
                 # moment the level breaks — not at the bar's close).
                 raw_exit = close_p if real_option_price is not None else bs(
-                    stop_px, self.strike, T_current, cfg.risk_free_rate, cfg.assumed_iv
+                    stop_fill_px, self.strike, T_current, cfg.risk_free_rate, cfg.assumed_iv
                 )
                 exit_prem = raw_exit * (1 - slip)
         else:
@@ -178,8 +182,9 @@ class ORBStrategy:
                     stop_px, stop_label = trail, "Trailing SL Hit"
             if stop_px is not None and tick_high >= stop_px:
                 triggered = stop_label
+                stop_fill_px = max(stop_px, tick_open)
                 raw_exit = close_p if real_option_price is not None else bs(
-                    stop_px, self.strike, T_current, cfg.risk_free_rate, cfg.assumed_iv
+                    stop_fill_px, self.strike, T_current, cfg.risk_free_rate, cfg.assumed_iv
                 )
                 exit_prem = raw_exit * (1 - slip)
 
@@ -211,7 +216,7 @@ class ORBStrategy:
             _exit_shape = "arrowUp" if net_pnl > 0 else "arrowDown"
             _exit_pos   = "belowBar" if net_pnl > 0 else "aboveBar"
             # Determine the NIFTY price at exit and persist on state
-            nifty_exit_px = stop_px if triggered in ("Trailing SL Hit", "Stop Loss Hit") else tick_close
+            nifty_exit_px = stop_fill_px if triggered in ("Trailing SL Hit", "Stop Loss Hit") else tick_close
             self.state.exit_nifty_px = nifty_exit_px
             self.state.markers.append({        # NIFTY chart — show NIFTY exit price
                 "time": unix_time, "position": _exit_pos,
@@ -262,9 +267,20 @@ class ORBStrategy:
 
         expiry_str = f"Exp {expiry.day} {expiry.strftime('%b')}"   # e.g. "Exp 2 Jun"
 
-        if tick_high > self.state.or_high:
-            if direction == "PUT":
-                return None   # user restricted to PUT-only; skip CALL breakout
+        # A restricted direction simply ignores the other side's breakout, so the
+        # allowed side is still evaluated on the same bar.
+        call_break = tick_high > self.state.or_high and direction != "PUT"
+        put_break  = tick_low  < self.state.or_low  and direction != "CALL"
+        if call_break and put_break:
+            # One wide bar pierced BOTH sides (only possible on candle replay —
+            # live ticks are single prices). The level nearer the bar's open is
+            # the one price reached first; never favour CALL by default.
+            if abs(tick_open - self.state.or_high) <= abs(tick_open - self.state.or_low):
+                put_break = False
+            else:
+                call_break = False
+
+        if call_break:
             entry_px = max(tick_open, self.state.or_high)
             self.strike = OptionsMath.get_atm_strike(entry_px, cfg.strike_spacing)
             entry_prem = OptionsMath.bs_call(entry_px, self.strike, T_entry, cfg.risk_free_rate, cfg.assumed_iv)
@@ -275,9 +291,7 @@ class ORBStrategy:
             )
             self.state.position_type = "CALL"
 
-        elif tick_low < self.state.or_low:
-            if direction == "CALL":
-                return None   # user restricted to CALL-only; skip PUT breakout
+        elif put_break:
             entry_px = min(tick_open, self.state.or_low)
             self.strike = OptionsMath.get_atm_strike(entry_px, cfg.strike_spacing)
             entry_prem = OptionsMath.bs_put(entry_px, self.strike, T_entry, cfg.risk_free_rate, cfg.assumed_iv)

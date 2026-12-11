@@ -29,21 +29,126 @@ import { Icon } from '../shared/icon';
       eyebrow="MARKET EXPLORER"
       ><button class="btn" [disabled]="loading()" (click)="load()">
         <ax-icon name="refresh" />Refresh</button
-      ><button class="btn primary" [disabled]="scanBusy()" (click)="scan()">
+      ><button class="btn primary" (click)="openMomentum()">
         <ax-icon name="bolt" />{{ scanBusy() ? 'Scanning…' : 'Momentum scan' }}
       </button></ax-heading
     ><ax-error [text]="error()" />
-    @if (scanStatus()) {
-      <div class="alert info">{{ scanStatus() }}</div>
-    }
+    @if (momentumMode()) {
+      <div class="panel momentum">
+        <div class="panel-heading">
+          <div>
+            <h2>Momentum scanner</h2>
+            <p class="muted">
+              Hard screen: market cap ₹1,000 Cr – ₹1 lakh Cr · within 5% of the 52-week high · above
+              the 200-day average. Survivors are scored on the full checklist.
+            </p>
+          </div>
+          <div class="button-row">
+            <button class="btn small" (click)="momentumMode.set(false)">← All instruments</button>
+            <button
+              class="btn small"
+              [class.primary]="bestOnly()"
+              [attr.aria-pressed]="bestOnly()"
+              (click)="bestOnly.set(!bestOnly())"
+            >
+              Best only (80+)
+            </button>
+            <button class="btn small" [disabled]="scanBusy()" (click)="scan(true)">Re-scan</button>
+          </div>
+        </div>
+        @if (scanBusy()) {
+          <div class="mom-progress" role="progressbar" [attr.aria-valuenow]="scanPct()">
+            <div [style.width.%]="scanPct()"></div>
+          </div>
+        }
+        @if (scanStatus()) {
+          <p class="muted">{{ scanStatus() }}</p>
+        }
+        @if (momentum().length) {
+          <p class="muted">
+            Showing {{ momentumShown().length }} of {{ momentum().length }} qualifying stocks, best
+            first.
+          </p>
+        }
+        @for (m of momentumShown(); track m.symbol; let i = $index) {
+          <article class="mom-card">
+            <div class="mom-head">
+              <button
+                class="icon-btn star"
+                [class.starred]="isWatched(m.symbol)"
+                [attr.aria-label]="(isWatched(m.symbol) ? 'Remove ' : 'Watch ') + m.symbol"
+                [disabled]="pending() === m.symbol"
+                (click)="toggle(m)"
+              >
+                <ax-icon name="star" />
+              </button>
+              <button
+                class="mom-row"
+                [attr.aria-expanded]="expanded() === m.symbol"
+                (click)="expanded.set(expanded() === m.symbol ? '' : m.symbol)"
+              >
+                <span class="mom-rank">{{ i + 1 }}</span>
+                <span class="mom-grade" [attr.data-grade]="m.grade">{{ m.grade }}</span>
+                <span class="mom-name"
+                  ><strong>{{ m.symbol }}</strong
+                  ><small>{{ m.name }} · {{ m.sector || 'Other' }}</small></span
+                >
+                <span class="mom-num"
+                  ><small>Price</small>{{ m.ltp | currency: 'INR' }}</span
+                >
+                <span class="mom-num"><small>Market cap</small>{{ mcap(m.market_cap_cr) }}</span>
+                <span class="mom-score"
+                  ><b>{{ m.score }}</b
+                  ><small>{{ m.passed }}/{{ m.total_checks }} checks</small></span
+                >
+                <span class="mom-verdict">{{ m.verdict }}</span>
+              </button>
+            </div>
+            @if (expanded() === m.symbol) {
+              <div class="mom-checks">
+                @for (c of m.checks; track c.label) {
+                  <span
+                    class="mom-chip"
+                    [class.ok]="c.pass === true"
+                    [class.bad]="c.pass === false"
+                    [attr.title]="'Target: ' + c.target"
+                  >
+                    <b>{{ c.pass === true ? '✓' : c.pass === false ? '✕' : '–' }}</b>
+                    {{ c.label }} <em>{{ c.value }}</em>
+                  </span>
+                }
+              </div>
+              <div class="button-row mom-actions">
+                <a class="btn small" routerLink="/charts" [queryParams]="{ symbol: m.symbol, view: 'single' }">Open chart</a>
+                <a class="btn small" routerLink="/orders" [queryParams]="{ symbol: m.symbol }">Buy / sell</a>
+              </div>
+            }
+          </article>
+        } @empty {
+          @if (!scanBusy()) {
+            <p class="empty-cell">
+              {{
+                momentum().length
+                  ? 'No stock scores 80 or more today. Turn off “Best only” to see the rest.'
+                  : 'No stocks passed the hard screen today.'
+              }}
+            </p>
+          }
+        }
+        <p class="muted mom-note">
+          Not checked automatically — judge these yourself: bull-flag pattern, number of bases (≤3),
+          earnings growth, the business story and sector strength.
+        </p>
+      </div>
+    } @else {
     <div class="panel">
       <div class="toolbar">
         <div class="search-input">
           <ax-icon name="search" /><ax-symbol-search
-            label="Search stocks"
+            label="Search stocks and indices"
             [value]="search()"
             (valueChange)="search.set($event); reset()"
-            [equity]="true"
+            [equity]="false"
             [required]="false"
           />
         </div>
@@ -59,7 +164,7 @@ import { Icon } from '../shared/icon';
         </select>
         <div class="segmented">
           <button [class.active]="!watchOnly()" (click)="watchOnly.set(false); reset()">
-            All stocks</button
+            All instruments</button
           ><button [class.active]="watchOnly()" (click)="watchOnly.set(true); reset()">
             Watchlist <span class="count">{{ watch().length }}</span>
           </button>
@@ -83,8 +188,8 @@ import { Icon } from '../shared/icon';
           [ngModel]="sort()"
           (ngModelChange)="sort.set($event); reset()"
         >
-          <option value="symbol">Symbol A–Z</option>
-          <option value="change">Change: high to low</option>
+          <option value="symbol">{{ search().trim() ? 'Best match · A–Z' : 'Symbol A–Z' }}</option>
+          <option value="change">{{ search().trim() ? 'Best match · Change' : 'Change: high to low' }}</option>
         </select>
       </div>
       <div class="table-scroll">
@@ -135,7 +240,7 @@ import { Icon } from '../shared/icon';
                   {{ s.change_pct == null ? '—' : (s.change_pct | number: '1.2-2') + '%' }}
                 </td>
                 <td class="numeric">{{ s.volume == null ? '—' : (s.volume | number) }}</td>
-                <td><button class="btn small" (click)="details(s)">Technicals</button></td>
+                <td><div class="button-row"><a class="btn small" routerLink="/charts" [queryParams]="{ symbol: s.symbol, view: 'single' }">Open chart</a><button class="btn small" (click)="details(s)">Technicals</button></div></td>
               </tr>
             } @empty {
               <tr>
@@ -161,6 +266,7 @@ import { Icon } from '../shared/icon';
         </div>
       </div>
     </div>
+    }
     @if (selected()) {
       <div class="modal-backdrop" (click)="selected.set(null)">
         <section
@@ -199,16 +305,42 @@ import { Icon } from '../shared/icon';
             (click)="selected.set(null)"
             >Open chart<ax-icon name="arrow"
           /></a>
-          <a
-            class="btn full"
-            routerLink="/orders"
-            [queryParams]="{ symbol: selected()?.symbol }"
-            (click)="selected.set(null)"
-            >Buy / sell equity</a
-          >
+          @if (selected()?.sector !== 'Indices') {
+            <a
+              class="btn full"
+              routerLink="/orders"
+              [queryParams]="{ symbol: selected()?.symbol }"
+              (click)="selected.set(null)"
+              >Buy / sell equity</a
+            >
+          }
         </section>
       </div>
     }`,
+  styles: [
+    `
+      .mom-progress { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; margin: 10px 0 4px; }
+      .mom-progress > div { height: 100%; background: var(--accent); transition: width 0.4s; }
+      .mom-card { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; background: var(--surface); }
+      .mom-head { display: flex; align-items: center; gap: 4px; padding: 4px 8px 4px 4px; }
+      .mom-row { flex: 1; display: grid; grid-template-columns: 28px 34px minmax(140px, 1.6fr) 1fr 1fr 90px 1.1fr; align-items: center; gap: 12px; background: none; border: 0; padding: 8px; text-align: left; cursor: pointer; color: inherit; font: inherit; }
+      .mom-row small { display: block; color: var(--muted); font-size: 11px; }
+      .mom-rank { color: var(--muted); font-size: 12px; text-align: center; }
+      .mom-grade { display: inline-flex; justify-content: center; align-items: center; width: 30px; height: 30px; border-radius: 6px; font-weight: 700; background: var(--surface-soft, #eef2f5); }
+      .mom-grade[data-grade='A'] { background: var(--mint); color: var(--accent); }
+      .mom-grade[data-grade='D'] { color: var(--red); }
+      .mom-score b { font-size: 20px; }
+      .mom-verdict { color: var(--muted); font-size: 12px; }
+      .mom-checks { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 14px 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+      .mom-chip { font-size: 12px; padding: 3px 9px; border-radius: 12px; background: var(--surface-soft, #eef2f5); color: var(--muted); }
+      .mom-chip.ok { background: var(--mint); color: var(--accent); }
+      .mom-chip.bad { background: var(--surface-negative, #fbe9eb); color: var(--red); }
+      .mom-chip em { font-style: normal; opacity: 0.85; margin-left: 4px; }
+      .mom-actions { padding: 0 14px 12px; }
+      .mom-note { margin-top: 14px; font-size: 12px; }
+      @media (max-width: 800px) { .mom-row { grid-template-columns: 24px 30px 1fr 70px; } .mom-num, .mom-verdict { display: none; } }
+    `,
+  ],
 })
 export class Markets implements OnInit, OnDestroy {
   api = inject(Api);
@@ -246,6 +378,14 @@ export class Markets implements OnInit, OnDestroy {
   technicalError = signal('');
   scanBusy = signal(false);
   scanStatus = signal('');
+  scanPct = signal(0);
+  momentum = signal<any[]>([]);
+  momentumMode = signal(false);
+  bestOnly = signal(false);
+  expanded = signal('');
+  momentumShown = computed(() =>
+    this.bestOnly() ? this.momentum().filter((m) => m.score >= 80) : this.momentum(),
+  );
   private scanTimer: any;
   private quoteRequest = 0;
   sectors = computed(() =>
@@ -258,7 +398,12 @@ export class Markets implements OnInit, OnDestroy {
     ].sort(),
   );
   filtered = computed(() => {
-    const q = this.search().toLowerCase();
+    const q = this.search().trim().toLowerCase();
+    const relevance = (stock: Stock) => {
+      if (!q) return 0;
+      const symbol = stock.symbol.toLowerCase();
+      return symbol === q ? 0 : symbol.startsWith(q) ? 1 : symbol.includes(q) ? 2 : 3;
+    };
     return (this.watchOnly() ? this.watch() : this.stocks())
       .filter(
         (s) =>
@@ -266,9 +411,9 @@ export class Markets implements OnInit, OnDestroy {
           (!q || (s.symbol + ' ' + s.name + ' ' + s.company_name).toLowerCase().includes(q)),
       )
       .sort((a, b) =>
-        this.sort() === 'change'
+        relevance(a) - relevance(b) || (this.sort() === 'change'
           ? (b.change_pct ?? -Infinity) - (a.change_pct ?? -Infinity)
-          : a.symbol.localeCompare(b.symbol),
+          : a.symbol.localeCompare(b.symbol)),
       );
   });
   pages = computed(() => Math.max(1, Math.ceil(this.filtered().length / 25)));
@@ -367,10 +512,20 @@ export class Markets implements OnInit, OnDestroy {
   isMetric(value: unknown): value is number {
     return typeof value === 'number';
   }
-  async scan() {
+  mcap(cr: number | null) {
+    if (cr == null) return '—';
+    return cr >= 1000 ? '₹' + (cr / 1000).toFixed(1) + 'k Cr' : '₹' + cr + ' Cr';
+  }
+  openMomentum() {
+    this.momentumMode.set(true);
+    if (!this.scanBusy()) void this.scan(false);
+  }
+  async scan(force = false) {
+    if (this.scanBusy()) return;
     this.scanBusy.set(true);
+    this.error.set('');
     try {
-      await this.api.post('/screener/momentum-scan');
+      await this.api.post('/screener/momentum-scan', force ? { force: true } : {});
       await this.pollScan();
     } catch (e) {
       this.error.set(message(e));
@@ -381,18 +536,17 @@ export class Markets implements OnInit, OnDestroy {
     try {
       const d = await this.api.get('/screener/momentum-scan');
       if (this.destroyed) return;
-      this.scanStatus.set(
-        `${d.stage || d.status} · ${d.done}/${d.total} instruments · ${d.qualifiers} qualifiers`,
-      );
+      if (d.results) this.momentum.set(d.results);
+      this.scanPct.set(d.total ? Math.round((d.done / d.total) * 100) : 0);
       if (d.status === 'running') {
+        this.scanStatus.set(
+          `${d.stage || 'Scanning'} · ${d.done}/${d.total} · ${d.qualifiers} passed the screen so far`,
+        );
         this.scanTimer = setTimeout(() => void this.pollScan(), 3000);
       } else {
         this.scanBusy.set(false);
+        this.scanStatus.set('');
         if (d.error) this.error.set(d.error);
-        if (d.results?.length) {
-          this.stocks.set(d.results.map((r: any) => ({ ...r, name: r.name || r.symbol })));
-          this.reset();
-        }
       }
     } catch (e) {
       this.scanBusy.set(false);

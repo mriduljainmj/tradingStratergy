@@ -428,8 +428,22 @@ export class Backtests implements OnInit {
     }));
   }
   async run() {
-    this.busy.set(true);
     this.error.set('');
+    let targets: number[] = [];
+    let orTimes: string[] = [];
+    if (this.type === 'optimize') {
+      targets = this.targets.split(',').map((s) => s.trim()).filter(Boolean).map(Number);
+      orTimes = this.times.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!targets.length || targets.some((t) => !Number.isInteger(t) || t < 1)) {
+        this.error.set('Targets must be whole numbers of points, for example 80, 100, 130.');
+        return;
+      }
+      if (!orTimes.length || orTimes.some((t) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(t))) {
+        this.error.set('Opening-range end times must look like 09:25, 09:35.');
+        return;
+      }
+    }
+    this.busy.set(true);
     this.result.set(null);
     try {
       const body =
@@ -437,8 +451,8 @@ export class Backtests implements OnInit {
           ? {
               from_date: this.from,
               to_date: this.to,
-              targets: this.targets.split(',').map(Number),
-              or_times: this.times.split(',').map((s) => s.trim()),
+              targets,
+              or_times: orTimes,
               directions: [this.direction],
               metric: this.metric,
             }

@@ -1,11 +1,17 @@
 import datetime
+import hmac
 import logging
 import os
 import re
+import secrets
+import threading
+import time
+from urllib.parse import quote, quote_plus
 
 import bcrypt
 from flask import Blueprint, jsonify, redirect, request, session
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
+from sqlalchemy.exc import IntegrityError
 
 from db.database import SessionLocal
 from db.models import User, Strategy
@@ -55,6 +61,54 @@ def _seed_default_strategy(db, user_id: int):
 
 def _bad(msg, code=400):
     return jsonify({"ok": False, "error": msg}), code
+
+
+def _server_error(exc):
+    """Log the real cause; never echo database/driver internals to the client."""
+    logger.exception("Unhandled auth error: %s", type(exc).__name__)
+    return _bad("Something went wrong. Please try again.", 500)
+
+
+# ── Login throttling (single-process app: in-memory is sufficient) ─────────────
+_FAIL_WINDOW = 600          # seconds
+_MAX_FAILS_PER_ACCOUNT = 8
+_MAX_FAILS_PER_IP = 60
+_fails: dict = {}
+_fails_lock = threading.Lock()
+# Verified against when the email is unknown, so response time doesn't reveal it.
+_DUMMY_HASH = bcrypt.hashpw(b"not-a-real-password", bcrypt.gensalt())
+
+
+def _recent(key):
+    cutoff = time.monotonic() - _FAIL_WINDOW
+    hits = [t for t in _fails.get(key, []) if t > cutoff]
+    if hits:
+        _fails[key] = hits
+    else:
+        _fails.pop(key, None)
+    return hits
+
+
+def _login_blocked(email: str, ip: str):
+    """Seconds to wait if this account/IP is locked out, else 0."""
+    with _fails_lock:
+        for key, limit in ((("acct", email), _MAX_FAILS_PER_ACCOUNT), (("ip", ip), _MAX_FAILS_PER_IP)):
+            hits = _recent(key)
+            if len(hits) >= limit:
+                return max(1, int(hits[0] + _FAIL_WINDOW - time.monotonic()))
+    return 0
+
+
+def _record_login_failure(email: str, ip: str):
+    with _fails_lock:
+        now = time.monotonic()
+        for key in (("acct", email), ("ip", ip)):
+            _fails.setdefault(key, []).append(now)
+
+
+def _clear_login_failures(email: str):
+    with _fails_lock:
+        _fails.pop(("acct", email), None)
 
 
 # ── Pages ──────────────────────────────────────────────────────────────────────
@@ -109,9 +163,12 @@ def register():
 
         token = create_access_token(identity=str(user.id), additional_claims={"auth_version": user.auth_version or 0})
         return jsonify({"ok": True, "token": token, "user": user.to_dict()}), 201
+    except IntegrityError:
+        db.rollback()
+        return _bad("Email or username already registered.")
     except Exception as e:
         db.rollback()
-        return _bad(str(e), 500)
+        return _server_error(e)
     finally:
         db.close()
 
@@ -125,11 +182,22 @@ def login():
     if not email or not password:
         return _bad("Email and password are required.")
 
+    ip = request.remote_addr or "?"
+    wait = _login_blocked(email, ip)
+    if wait:
+        resp = _bad(f"Too many failed sign-in attempts. Try again in {max(1, wait // 60)} minute(s).", 429)
+        resp[0].headers["Retry-After"] = str(wait)
+        return resp
+
     db = SessionLocal()
     try:
         user = db.query(User).filter_by(email=email).first()
-        if not user or not bcrypt.checkpw(password.encode(), user.password_hash.encode()):
+        stored = user.password_hash.encode() if user else _DUMMY_HASH
+        valid = bcrypt.checkpw(password.encode(), stored)
+        if not user or not valid:
+            _record_login_failure(email, ip)
             return _bad("Invalid email or password.", 401)
+        _clear_login_failures(email)
 
         token = create_access_token(identity=str(user.id), additional_claims={"auth_version": user.auth_version or 0})
 
@@ -230,6 +298,7 @@ def update_profile():
             user.photo_base64 = photo or None
 
         # Password change (optional)
+        password_changed = False
         if data.get("new_password"):
             old_pw = data.get("old_password", "")
             if not bcrypt.checkpw(old_pw.encode(), user.password_hash.encode()):
@@ -239,13 +308,20 @@ def update_profile():
                 return _bad("New password must be at least 8 characters.")
             user.password_hash = bcrypt.hashpw(new_pw.encode(), bcrypt.gensalt()).decode()
             user.auth_version = (user.auth_version or 0) + 1
+            password_changed = True
 
         db.commit()
         db.refresh(user)
-        return jsonify({"ok": True, "user": user.to_dict()})
+        out = {"ok": True, "user": user.to_dict()}
+        if password_changed:
+            # Every older token is now revoked; hand back a fresh one so the
+            # session that changed the password is not signed out by its own change.
+            out["token"] = create_access_token(
+                identity=str(user.id), additional_claims={"auth_version": user.auth_version or 0})
+        return jsonify(out)
     except Exception as e:
         db.rollback()
-        return _bad(str(e), 500)
+        return _server_error(e)
     finally:
         db.close()
 
@@ -287,6 +363,11 @@ def _apply_token_to_broker(user_id: int, api_key: str, access_token: str):
                 _db.close()
     except Exception as e:
         logger.warning(f"Could not fetch Kite profile for user {user_id}: {e}")
+
+    # Reconnecting a browser must not change an already-running engine's
+    # entry controls. Background auto-resume applies only to stopped engines.
+    if ue.is_running:
+        return
 
     # Start the engine in PAPER mode if it isn't already running
     with SessionLocal() as session_db:
@@ -385,14 +466,23 @@ def save_kite_credentials():
         if not user:
             return _bad("User not found.", 404)
 
+        key_changed = (user.kite_api_key_stored or "") != api_key
         user.kite_api_key_stored = api_key
         user.kite_api_secret_enc = encrypt_token(api_secret)
+        if key_changed and user.kite_access_token_enc:
+            # An access token only works with the API key that issued it; keeping
+            # it would leave the engine failing with "Incorrect api_key/access_token".
+            user.kite_access_token_enc = None
+            user.kite_token_date = None
         db.commit()
         db.refresh(user)
+        if key_changed:
+            from core.engine_pool import engine_pool
+            engine_pool.remove(uid)
         return jsonify({"ok": True, "user": user.to_dict()})
     except Exception as e:
         db.rollback()
-        return _bad(str(e), 500)
+        return _server_error(e)
     finally:
         db.close()
 
@@ -433,9 +523,14 @@ def kite_login_url():
         kite = KiteConnect(api_key=api_key)
         login_url = kite.login_url()
 
-        # Store uid in server-side session — the callback reads it back
+        # Store uid + a one-time state in the server-side session. Kite echoes
+        # redirect_params back on the callback, which lets us reject callbacks we
+        # did not start (otherwise a crafted link could attach an attacker's
+        # Zerodha session to this user's account).
+        state = secrets.token_urlsafe(16)
         session["kite_oauth_uid"] = uid
-
+        session["kite_oauth_state"] = state
+        login_url += ("&" if "?" in login_url else "?") + "redirect_params=" + quote("state=" + state)
         return jsonify({"ok": True, "login_url": login_url})
     finally:
         db.close()
@@ -467,7 +562,13 @@ def kite_callback():
         # while the Kite redirect URL points to production).  The request_token is still
         # unconsumed, so surface it so the user can paste it into their local server's
         # "Exchange request_token" field rather than showing a useless error.
-        return redirect(f"/profile?kite_pending={request_token}")
+        return redirect(f"/profile?kite_pending={quote_plus(request_token)}")
+
+    expected = session.get("kite_oauth_state") or ""
+    if not expected or not hmac.compare_digest(expected, request.args.get("state", "")):
+        session.pop("kite_oauth_state", None)
+        return redirect("/profile?kite_error=Kite+login+could+not+be+verified.+Start+the+login+again+from+this+page.")
+    session.pop("kite_oauth_state", None)
 
     db = SessionLocal()
     try:
@@ -503,8 +604,7 @@ def kite_callback():
 
     except Exception as e:
         logger.error(f"Kite OAuth callback failed: {e}")
-        msg = str(e).replace(" ", "+")[:120]
-        return redirect(f"/profile?kite_error={msg}")
+        return redirect(f"/profile?kite_error={quote_plus(str(e)[:120])}")
     finally:
         db.close()
 
@@ -640,7 +740,9 @@ def delete_account():
 
         # Children have non-nullable user_id FKs — bulk-delete them first,
         # otherwise SQLAlchemy tries to NULL them out and the delete fails.
-        from db.models import Trade, Strategy, Watchlist, ExecutionIncident, ChartWorkspace, WatchlistCollection, ChartAnnotation, ManualEquityOrder
+        from db.models import (Trade, Strategy, Watchlist, ExecutionIncident, ChartWorkspace,
+                               WatchlistCollection, ChartAnnotation, ManualEquityOrder, OpenPosition)
+        db.query(OpenPosition).filter_by(user_id=uid).delete(synchronize_session=False)
         db.query(ManualEquityOrder).filter_by(user_id=uid).delete(synchronize_session=False)
         db.query(WatchlistCollection).filter_by(user_id=uid).delete(synchronize_session=False)
         db.query(ChartAnnotation).filter_by(user_id=uid).delete(synchronize_session=False)
@@ -655,7 +757,7 @@ def delete_account():
         return jsonify({"ok": True})
     except Exception as e:
         db.rollback()
-        return _bad(str(e), 500)
+        return _server_error(e)
     finally:
         db.close()
 
@@ -681,6 +783,6 @@ def clear_kite_token():
         return jsonify({"ok": True})
     except Exception as e:
         db.rollback()
-        return _bad(str(e), 500)
+        return _server_error(e)
     finally:
         db.close()

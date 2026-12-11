@@ -131,15 +131,19 @@ def _compute_technicals(symbol: str, broker=None) -> dict:
     if not broker:
         return {"error": "Broker not available"}
 
-    today   = datetime.date.today()
-    from_dt = today - datetime.timedelta(days=300)   # ~200 trading days
+    today   = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
+    from_dt = today - datetime.timedelta(days=420)   # ≥252 sessions even after holidays
 
     try:
-        # Resolve NSE instrument token (single network call, ~100 KB JSON)
-        instruments = broker.kite.instruments("NSE")
+        # Reuse the day's cached instrument list rather than re-downloading it.
+        from dashboard.routes import _nse_inst_cache
+        instruments = _nse_inst_cache.get("data") if _nse_inst_cache.get("date") == str(today) else None
+        if not instruments:
+            instruments = broker.kite.instruments("NSE")
+            _nse_inst_cache["data"], _nse_inst_cache["date"] = instruments, str(today)
         token = None
         for inst in instruments:
-            if inst.get("tradingsymbol") == symbol and inst.get("segment") == "NSE":
+            if inst.get("tradingsymbol") == symbol and inst.get("segment") in ("NSE", "INDICES"):
                 token = inst["instrument_token"]
                 break
         if not token:
@@ -166,8 +170,9 @@ def _compute_technicals(symbol: str, broker=None) -> dict:
             return None
         return round(sum(closes[-n:]) / n, 2)
 
-    w52_high = round(max(highs),  2)
-    w52_low  = round(min(lows),   2)
+    # 52 weeks ≈ 252 sessions (the fetch window is longer so MA200 always has data)
+    w52_high = round(max(highs[-252:]),  2)
+    w52_low  = round(min(lows[-252:]),   2)
     ltp      = closes[-1]
 
     return {
@@ -221,32 +226,31 @@ def all_instruments():
 
     instruments = cache.get("data", [])
 
-    # Build result — main NSE board EQ only (exclude SME, bonds, ETF NAVs, debentures)
+    # Build result — main NSE board equities and NSE indices.
     seen = set()
     result = []
     for inst in instruments:
-        if inst.get("instrument_type") != "EQ":
-            continue
-        if inst.get("segment") != "NSE":  # excludes NSE-SME, bonds, NCDs
+        is_index = inst.get("segment") == "INDICES"
+        if not is_index and (inst.get("instrument_type") != "EQ" or inst.get("segment") != "NSE"):
             continue
         sym = inst.get("tradingsymbol", "").strip()
         if not sym or sym in seen:
             continue
-        # Skip bond/NCD symbols starting with a digit
-        if sym[0].isdigit():
+        # Equity-only exclusions must not hide index symbols.
+        if not is_index and sym[0].isdigit():
             continue
         # Skip ETF iNAV indicator values (e.g. GROWSLINAV, SETFGOINAV)
-        if sym.endswith('INAV') or sym.endswith('NAV'):
+        if not is_index and (sym.endswith('INAV') or sym.endswith('NAV')):
             continue
         # Skip SME board, trade-to-trade, bonds with hyphens (e.g. DEEM-SM, AAFS27B-N3)
-        if '-' in sym:
+        if not is_index and '-' in sym:
             continue
         seen.add(sym)
         info = STOCK_INFO.get(sym, {})
         result.append({
             "symbol": sym,
             "name":   info.get("name") or inst.get("name", sym),
-            "sector": info.get("sector", ""),
+            "sector": "Indices" if is_index else info.get("sector", ""),
         })
 
     # Also add our curated list stocks that might not be in EQ instruments (indices etc.)
@@ -530,6 +534,8 @@ def _run_momentum_scan(broker):
         st.update(status="running", stage="Stage 1 · bulk screen",
                   done=0, total=len(universe), qualifiers=0, results=[], error="")
 
+        failed = [0]   # lookups that errored (vs. stocks that simply failed the screen)
+
         def stage1(pair):
             sym, token = pair
             try:
@@ -548,6 +554,7 @@ def _run_momentum_scan(broker):
                     return None
                 return (sym, token, round(mcap_cr))
             except Exception:
+                failed[0] += 1
                 return None
 
         survivors = []
@@ -560,12 +567,20 @@ def _run_momentum_scan(broker):
                     survivors.append(r)
                     st["qualifiers"] = len(survivors)
 
+        # An outage must not look like "no stock qualifies today".
+        if failed[0] > 0.5 * len(universe):
+            st.update(status="error", stage="",
+                      error=f"Market-data source (Yahoo Finance) failed for {failed[0]} of "
+                            f"{len(universe)} stocks. No results were produced — retry in a few minutes.")
+            return
+
         survivors = survivors[:250]   # sanity cap for stage 2
         st.update(stage="Stage 2 · checklist scoring", done=0, total=len(survivors))
 
         to_dt   = datetime.date.today()
         from_dt = to_dt - datetime.timedelta(days=420)
         results = []
+        consecutive_failures = 0
         for sym, token, mcap_cr in survivors:
             st["done"] += 1
             if not token:
@@ -574,8 +589,15 @@ def _run_momentum_scan(broker):
                 recs = broker.kite.historical_data(
                     token, f"{from_dt} 09:15:00", f"{to_dt} 15:30:00", "day")
                 _t.sleep(0.12)
+                consecutive_failures = 0
             except Exception as e:
                 logger.debug(f"scan stage2 {sym}: {e}")
+                consecutive_failures += 1
+                if consecutive_failures >= 10:
+                    st.update(status="error", stage="",
+                              error="Kite price history is failing (session expired or rate-limited). "
+                                    "Reconnect Kite in Profile and re-scan.")
+                    return
                 continue
             row = _momentum_row(sym, recs, mcap_cr)
             if row is None:

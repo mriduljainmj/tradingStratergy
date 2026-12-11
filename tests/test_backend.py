@@ -31,7 +31,13 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertFalse(strategy.in_position)
 
     def test_regular_user_can_close_paper_but_not_live_or_enter(self):
-        ue = SimpleNamespace(is_running=True, state=SimpleNamespace(app_mode='PAPER', in_position=True, manual_action=''))
+        from core.state import BotState
+        from core.strategy import ORBStrategy
+        from config.settings import TradingConfig
+        state = BotState(app_mode='PAPER')
+        strategy = ORBStrategy(TradingConfig(), state)
+        strategy.in_position = True
+        ue = SimpleNamespace(is_running=True, state=state, _engine=SimpleNamespace(strategy=strategy))
         headers = fixtures.DashboardSmokeTests.headers[1]
         with patch('dashboard.routes._ue', return_value=ue):
             response = self.client.post('/api/manual-trade', headers=headers, json={'action':'exit'})
@@ -43,12 +49,20 @@ class BackendRegressionTests(unittest.TestCase):
             ue.state.app_mode = 'LIVE'
             self.assertEqual(self.client.post('/api/manual-trade', headers=headers, json={'action':'exit'}).status_code, 403)
             self.assertEqual(ue.state.manual_action, '')
+            response = self.client.post('/api/manual-trade', headers=self.h, json={'action':'exit'})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(ue.state.manual_action, 'EXIT')
+            ue.state.manual_action = ''
             ue.state.app_mode = 'PAPER'
-            ue.state.in_position = False
+            strategy.in_position = False
             self.assertEqual(self.client.post('/api/manual-trade', headers=headers, json={'action':'exit'}).status_code, 409)
-            ue.state.in_position = True
+            self.assertEqual(ue.state.manual_action, '')
+            strategy.in_position = True
             ue.is_running = False
             self.assertEqual(self.client.post('/api/manual-trade', headers=headers, json={'action':'exit'}).status_code, 400)
+            ue.is_running = True
+            ue._engine = None
+            self.assertEqual(self.client.post('/api/manual-trade', headers=headers, json={'action':'exit'}).status_code, 409)
 
     def test_chart_history_batches_warm_pages_without_extra_broker_calls(self):
         broker = Mock()
@@ -589,6 +603,34 @@ class BackendRegressionTests(unittest.TestCase):
             with SessionLocal() as db:
                 db.delete(db.get(Strategy,sid));db.commit()
 
+    def test_kite_reconnect_preserves_running_position_and_entry_controls(self):
+        from dashboard.auth_routes import _apply_token_to_broker
+        from core.engine_pool import UserEngine
+        from execution.trading_engine import TradingEngine
+        engine = UserEngine(1)
+        engine._engine = TradingEngine(engine.config, engine.state, engine.broker)
+        engine._engine.strategy.in_position = True
+        engine.state.option_label = 'NIFTY 22400 PE'
+        engine.state.entry_prem = 100
+        engine._thread = Mock()
+        engine._thread.is_alive.return_value = True
+        original_strategy = engine._engine.strategy
+        client = Mock()
+        client.profile.return_value = {}
+        with patch('core.engine_pool.engine_pool.get_or_create', return_value=engine), patch('kiteconnect.KiteConnect', return_value=client), patch.object(engine, 'start') as start:
+            for mode in ('PAPER', 'LIVE'):
+                for enabled in (False, True):
+                    engine.state.app_mode = mode
+                    engine.state.trades_enabled = enabled
+                    _apply_token_to_broker(1, 'test-key', 'test-token')
+                    self.assertEqual(engine.state.app_mode, mode)
+                    self.assertEqual(engine.state.trades_enabled, enabled)
+                    self.assertIs(engine._engine.strategy, original_strategy)
+                    self.assertTrue(original_strategy.in_position)
+                    self.assertEqual(engine.state.entry_prem, 100)
+                    self.assertEqual(engine.state.option_label, 'NIFTY 22400 PE')
+            start.assert_not_called()
+
     def test_kite_connect_clears_idle_login_message(self):
         from dashboard.auth_routes import _apply_token_to_broker
         from core.engine_pool import UserEngine
@@ -625,12 +667,47 @@ class BackendRegressionTests(unittest.TestCase):
         ue=engine_pool.get_or_create(1)
         with SessionLocal() as db:
             db.query(InstrumentCatalog).delete();db.commit()
-        with patch.object(ue.broker.kite,'instruments',return_value=[{'tradingsymbol':'RELIANCE','name':'Reliance Industries Limited','instrument_type':'EQ','instrument_token':123}]) as fetch:
+        with patch.object(ue.broker.kite,'instruments',return_value=[{'tradingsymbol':'RELIANCE','name':'Reliance Industries Limited','segment':'NSE','instrument_type':'EQ','instrument_token':123}]) as fetch:
             response=self.client.get('/api/symbols/search?q=industries&equity=1',headers=self.h)
             self.assertEqual(response.json['results'][0]['symbol'],'RELIANCE')
             self.client.get('/api/symbols/search?q=rel',headers=self.h)
             fetch.assert_called_once()
         self.assertEqual(self.client.get('/api/symbols/search?limit=oops',headers=self.h).status_code,400)
+
+    def test_nse_index_search_explorer_and_chart_use_its_own_token(self):
+        from db.models import InstrumentCatalog
+        from db.database import SessionLocal
+        from dashboard import routes
+        from core.engine_pool import engine_pool
+        with SessionLocal() as db:
+            db.query(InstrumentCatalog).delete(); db.commit()
+        instruments = [
+            dict(tradingsymbol='RELIANCE', name='Reliance Industries', segment='NSE', instrument_type='EQ', instrument_token=111),
+            dict(tradingsymbol='NIFTY 50', name='Nifty 50', segment='INDICES', instrument_type='EQ', instrument_token=256265),
+            dict(tradingsymbol='NIFTY SMLCAP 250', name='Nifty Smallcap 250', segment='INDICES', instrument_type='EQ', instrument_token=987654),
+        ]
+        ue = engine_pool.get_or_create(1)
+        old_cache = routes._nse_inst_cache
+        routes._nse_inst_cache = {'data': [], 'date': None}
+        candle = dict(date=datetime.datetime(2026, 10, 1, 9, 15), open=17000, high=17010, low=16990, close=17005)
+        try:
+            chart_ue = SimpleNamespace(broker=ue.broker, state=SimpleNamespace(kite_auth_error=False))
+            with patch.object(ue.broker.kite, 'instruments', return_value=instruments), patch.object(ue.broker.kite, 'access_token', 'test-token'), patch.object(ue.broker, 'get_historical_data', return_value=[candle]) as history, patch('dashboard.routes._ue', return_value=chart_ue):
+                found = self.client.get('/api/symbols/search?q=NIFTY SMLCAP 250', headers=self.h)
+                self.assertEqual([r['symbol'] for r in found.json['results']], ['NIFTY SMLCAP 250'])
+                equity = self.client.get('/api/symbols/search?q=NIFTY SMLCAP 250&equity=1', headers=self.h)
+                self.assertEqual(equity.json['results'], [])
+                explorer = self.client.get('/api/screener/all-instruments', headers=self.h)
+                self.assertIn('NIFTY SMLCAP 250', [r['symbol'] for r in explorer.json['data']])
+                self.assertIn('NIFTY 50', [r['symbol'] for r in explorer.json['data']])
+                chart = self.client.get('/api/chart/history?symbol=NIFTY%20SMLCAP%20250&interval=day&from=2026-10-01&to=2026-10-01', headers=self.h)
+                self.assertEqual(chart.status_code, 200, chart.json)
+                self.assertEqual(chart.json['symbol'], 'NIFTY SMLCAP 250')
+                self.assertEqual(chart.json['token'], 987654)
+                history.assert_called_once()
+                self.assertEqual(history.call_args.args[0], 987654)
+        finally:
+            routes._nse_inst_cache = old_cache
 
     def test_paper_capital_is_loaded_from_saved_settings(self):
         from core.engine_pool import EnginePool

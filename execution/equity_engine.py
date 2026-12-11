@@ -22,6 +22,8 @@ import logging
 import threading
 import time
 
+from core.market_calendar import is_trading_day
+from db.open_positions import clear_open_position, load_open_position, save_open_position
 from execution.notify import send_trade_alert
 
 logger = logging.getLogger(__name__)
@@ -91,6 +93,10 @@ class EquityEngine:
         self._stop_px   = 0.0
         self._target_px = 0.0
         self._manual = ""   # "ENTER" | "EXIT" (one-shot from dashboard)
+        self._prev_up = None   # last fast>slow state, for true cross detection
+        self._cross = None     # "UP" | "DOWN" | None on the current tick
+        self._token = None
+        self._holiday_checked = None   # date we last verified the exchange is open
 
     def manual(self, action: str):
         self._manual = action.upper()
@@ -142,6 +148,9 @@ class EquityEngine:
         try:
             self.status = "backfilling"
             self._backfill()
+            self._restore_open_position()
+            if not self.in_pos and self._traded_today():
+                self.done = True   # one trade per day, even across restarts
             key = f"NSE:{self.symbol}"
             self.status = "watching"
             while not self._stop.is_set():
@@ -150,7 +159,7 @@ class EquityEngine:
                 if self.execution_blocked:
                     self._nap(5)
                     continue
-                if now.weekday() >= 5 or t > datetime.time(15, 30):
+                if not is_trading_day(now.date()) or t > datetime.time(15, 30):
                     if self.in_pos:
                         self._exit(self.ltp, "Market Close")
                     if self.in_pos or self.execution_blocked:
@@ -162,6 +171,13 @@ class EquityEngine:
                     self.status = "awaiting open"
                     self._nap(15)
                     continue
+                if (t >= datetime.time(9, 25) and not self.in_pos
+                        and self._holiday_checked != now.date()):
+                    self._holiday_checked = now.date()
+                    if self._exchange_closed_today():
+                        logger.info(f"[{self.name}] no candles today — exchange closed")
+                        self._sleep_until_open("exchange closed today — resumes next session")
+                        continue
                 try:
                     ltp = self.broker.get_ltp(key)
                 except Exception as e:
@@ -189,9 +205,11 @@ class EquityEngine:
     def _sleep_until_open(self, status: str):
         """Park until the next trading session opens, then reset day state."""
         self.status = status
+        since = _now().date()   # never re-arm inside the session that just finished
         while not self._stop.is_set():
             now = _now()
-            if now.weekday() < 5 and datetime.time(9, 14) <= now.time() <= datetime.time(15, 30):
+            if (now.date() > since and is_trading_day(now.date())
+                    and datetime.time(9, 14) <= now.time() <= datetime.time(15, 30)):
                 break
             self._nap(30)
         if self._stop.is_set():
@@ -212,21 +230,38 @@ class EquityEngine:
         self.entry_px = 0.0
         self._backfill()   # (mostly empty at open; OR builds live)
 
+    def _lookup_token(self):
+        if self._token:
+            return self._token
+        from dashboard.routes import _nse_inst_cache
+        for inst in (_nse_inst_cache.get("data") or []):
+            if inst.get("tradingsymbol") == self.symbol and inst.get("segment") == "NSE":
+                self._token = inst["instrument_token"]
+                return self._token
+        for inst in self.broker.kite.instruments("NSE"):
+            if inst.get("tradingsymbol") == self.symbol and inst.get("segment") == "NSE":
+                self._token = inst["instrument_token"]
+                return self._token
+        return None
+
+    def _exchange_closed_today(self) -> bool:
+        """True only when the broker answers successfully with ZERO candles for the
+        first minutes of a weekday session (an unlisted exchange holiday)."""
+        try:
+            token = self._lookup_token()
+            if not token:
+                return False
+            today = _now().date()
+            recs = self.broker.kite.historical_data(
+                token, f"{today} 09:15:00", f"{today} 09:25:00", "minute")
+            return isinstance(recs, list) and len(recs) == 0
+        except Exception:
+            return False
+
     def _backfill(self):
         """Load today's 1-min candles to seed OR window and EMA history."""
         try:
-            token = None
-            from dashboard.routes import _nse_inst_cache
-            for inst in (_nse_inst_cache.get("data") or []):
-                if inst.get("tradingsymbol") == self.symbol and inst.get("segment") == "NSE":
-                    token = inst["instrument_token"]
-                    break
-            if not token:
-                insts = self.broker.kite.instruments("NSE")
-                for inst in insts:
-                    if inst.get("tradingsymbol") == self.symbol and inst.get("segment") == "NSE":
-                        token = inst["instrument_token"]
-                        break
+            token = self._lookup_token()
             if not token:
                 self.last_error = f"{self.symbol}: NSE token not found"
                 return
@@ -267,6 +302,15 @@ class EquityEngine:
             if self._closes:
                 self._closes[-1] = ltp
 
+        self._cross = None
+        if self.etype == "EMA_CROSS":
+            ef, es = self._ema(self.ema_fast), self._ema(self.ema_slow)
+            if ef is not None and es is not None:
+                up = ef > es
+                if self._prev_up is not None and up != self._prev_up:
+                    self._cross = "UP" if up else "DOWN"
+                self._prev_up = up
+
         if t < datetime.time(9, 35):
             self._or_high = max(self._or_high, ltp)
             self._or_low  = min(self._or_low or ltp, ltp)
@@ -285,7 +329,8 @@ class EquityEngine:
             stop_hit   = ltp <= self._stop_px   if sign == 1 else ltp >= self._stop_px
             target_hit = ltp >= self._target_px if sign == 1 else ltp <= self._target_px
             if stop_hit:
-                self._exit(self._stop_px, "Stop Loss Hit")
+                gap_px = min(ltp, self._stop_px) if sign == 1 else max(ltp, self._stop_px)
+                self._exit(gap_px, "Stop Loss Hit")
             elif target_hit:
                 self._exit(self._target_px, "Target Hit")
             elif t >= self.eod:
@@ -316,12 +361,82 @@ class EquityEngine:
                 elif not long_mode and self._or_low and ltp < self._or_low:
                     self._enter(ltp)
         elif self.etype == "EMA_CROSS":
-            ef, es = self._ema(self.ema_fast), self._ema(self.ema_slow)
-            if ef is not None and es is not None:
-                if (ef > es) if long_mode else (ef < es):
-                    self._enter(ltp)
+            if self._cross == ("UP" if long_mode else "DOWN"):
+                self._enter(ltp)
 
     # ── fills ─────────────────────────────────────────────────────────────────
+
+    def _persist_position(self):
+        save_open_position(
+            self.user_id, "EQUITY", self.sid, "PAPER" if self.paper else "LIVE",
+            self.symbol, self.direction, self.qty, self.entry_px,
+            stop_px=self._stop_px, target_px=self._target_px,
+            entry_time=getattr(self, "_entry_ts", None) and self._entry_ts.replace(tzinfo=None),
+            trading_day=_now().date())
+
+    def _restore_open_position(self):
+        """Resume a position that was open when the process stopped. LIVE positions
+        are verified against Kite first; anything unexplained blocks execution."""
+        mode = "PAPER" if self.paper else "LIVE"
+        rec = load_open_position(self.user_id, "EQUITY", self.sid, mode)
+        if not rec:
+            return
+        if rec["trading_day"] != _now().date():
+            clear_open_position(self.user_id, "EQUITY", self.sid, mode)
+            msg = (f"{self.name}: a {rec['direction']} {rec['symbol']} position from "
+                   f"{rec['trading_day']} was not closed by the app. Check Kite/trade history.")
+            self.last_error = msg
+            logger.warning(msg)
+            send_trade_alert("⚠️ " + msg)
+            return
+        qty, sign = int(rec["quantity"]), (1 if rec["direction"] == "LONG" else -1)
+        if not self.paper:
+            try:
+                net = self.broker.kite.positions().get("net") or []
+                held = sum(p.get("quantity", 0) for p in net
+                           if p.get("tradingsymbol") == self.symbol and p.get("product") == "MIS")
+            except Exception as exc:
+                self.last_error = f"position check failed: {str(exc)[:100]}"
+                self.status = "cannot verify broker position — execution paused"
+                self.execution_blocked = True
+                return
+            if held == 0:
+                clear_open_position(self.user_id, "EQUITY", self.sid, mode)
+                self.done = True
+                msg = (f"{self.name}: the {self.symbol} position is no longer open at the broker "
+                       f"(closed in Kite or squared off). Its P&L was not recorded — check Kite.")
+                self.last_error = msg
+                send_trade_alert("⚠️ " + msg)
+                return
+            if held != sign * qty:
+                self.last_error = f"broker shows {held} {self.symbol}, app expected {sign * qty}"
+                self.status = "position mismatch — execution paused"
+                self.execution_blocked = True
+                return
+        self.qty = qty
+        self.direction = rec["direction"]
+        self.in_pos = True
+        self.entry_px = rec["entry_price"]
+        self._stop_px = rec["stop_px"] or 0.0
+        self._target_px = rec["target_px"] or 0.0
+        if rec["entry_time"]:
+            self._entry_ts = rec["entry_time"].replace(tzinfo=_IST)
+        self.status = f"{self.direction} @ ₹{self.entry_px} (resumed after restart)"
+        logger.info(f"[{self.name}] resumed open {self.direction} {self.symbol} x{qty} @ {self.entry_px}")
+        send_trade_alert(f"🔄 <b>{self.name}</b>: resumed open {self.direction} {self.symbol} "
+                         f"×{qty} @ ₹{self.entry_px:,.2f} after a restart.")
+
+    def _traded_today(self) -> bool:
+        try:
+            from db.database import SessionLocal
+            from db.models import Trade
+            with SessionLocal() as db:
+                return db.query(Trade.id).filter(
+                    Trade.user_id == self.user_id, Trade.strategy_id == self.sid,
+                    Trade.date == _now().date(),
+                    Trade.trade_mode == ("PAPER" if self.paper else "LIVE")).first() is not None
+        except Exception:
+            return False
 
     def _todays_strategy_pnl(self) -> float:
         """Sum of today's saved net P&L for THIS strategy (₹)."""
@@ -373,6 +488,7 @@ class EquityEngine:
         self.status = f"{self.direction} @ ₹{fill}"
         logger.info(f"[{self.name}] BUY {self.symbol} x{self.qty} @ ₹{fill} "
                     f"SL {self._stop_px} TGT {self._target_px}")
+        self._persist_position()
         send_trade_alert(
             f"🟢 <b>{'BUY' if sign == 1 else 'SHORT'} {self.symbol}</b> ×{self.qty} ({'📋 Paper' if self.paper else '🔴 LIVE'})\n"
             f"Strategy: {self.name}\nEntry ₹{fill:,.2f} · SL ₹{self._stop_px:,.2f} · "
@@ -396,11 +512,13 @@ class EquityEngine:
                 self.execution_blocked = True
                 return
         gross   = round((fill - self.entry_px) * self.qty * sign, 2)
-        charges = equity_intraday_charges(self.entry_px * self.qty, fill * self.qty)
+        buy_val, sell_val = ((self.entry_px, fill) if sign == 1 else (fill, self.entry_px))
+        charges = equity_intraday_charges(buy_val * self.qty, sell_val * self.qty)
         net     = round(gross - charges, 2)
         self.in_pos = False
         self.done   = True
         self.live_pnl = 0.0
+        clear_open_position(self.user_id, "EQUITY", self.sid, "PAPER" if self.paper else "LIVE")
         self.status = f"done · {reason} · ₹{net:+,.2f}"
         logger.info(f"[{self.name}] EXIT {self.symbol} @ ₹{fill} ({reason}) net ₹{net}")
         try:

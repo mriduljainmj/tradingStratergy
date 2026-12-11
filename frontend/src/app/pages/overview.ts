@@ -330,7 +330,7 @@ import { liveCandles } from '../shared/live-candles';
       <div class="panel-heading">
         <div>
           <div class="eyebrow">OPTIONS WORKSPACE</div>
-          <h2>{{ selectedOption || desk.state()?.option_label || 'Option premium & chain' }}</h2>
+          <h2>{{ optionChartLabel() || 'Option premium & chain' }}</h2>
         </div>
         <button
           class="btn"
@@ -455,13 +455,13 @@ import { liveCandles } from '../shared/live-candles';
       <ax-error [text]="optionError()" />
       <div class="overview-chart-frame" #optionFrame>
         <div class="overview-chart-actions">
-          <strong>{{ selectedOption || desk.state()?.option_label || 'Option premium' }}</strong>
+          <strong>{{ optionChartLabel() || 'Option premium' }}</strong>
           <button
             class="btn small"
             aria-label="Fit option chart data"
             [disabled]="
               optionBusy() ||
-              !(browseOptions ? optionCandles().length : desk.state()?.option_prices?.length)
+              !displayOptionCandles().length
             "
             (click)="optionChart.fit()"
           >
@@ -472,7 +472,7 @@ import { liveCandles } from '../shared/live-candles';
             aria-label="Show latest option candles"
             [disabled]="
               optionBusy() ||
-              !(browseOptions ? optionCandles().length : desk.state()?.option_prices?.length)
+              !displayOptionCandles().length
             "
             (click)="optionChart.latest()"
           >
@@ -489,11 +489,11 @@ import { liveCandles } from '../shared/live-candles';
         <div class="performance-chart">
           <ax-chart
             #optionChart
-            [context]="browseOptions ? selectedOption : 'option:' + desk.state()?.option_token"
+            [context]="browseOptions ? selectedOption : desk.state()?.in_position ? 'option:' + desk.state()?.option_token : ''"
             [loading]="optionBusy()"
             [data]="displayOptionCandles()"
-            emptyTitle="Follow your option premium"
-            emptyText="Load contracts and choose an option, or follow the contract selected by your strategy."
+            [emptyTitle]="!browseOptions && !desk.state()?.in_position ? 'No active strategy trade' : 'Follow your option premium'"
+            [emptyText]="!browseOptions && !desk.state()?.in_position ? 'The option chart will appear when your strategy opens a position. Use Explore options to view a contract yourself.' : 'Load contracts and choose an option, or wait for the active contract’s candles to load.'"
           />
         </div>
       </div>
@@ -625,6 +625,11 @@ export class Overview implements OnInit, OnDestroy {
       : null;
   }
   optionToken = signal(0);
+  optionChartLabel() {
+    return this.browseOptions
+      ? this.selectedOption
+      : this.desk.state()?.in_position ? this.desk.state()?.option_label : '';
+  }
   private niftyFetchedAt = 0;
   private optionFetchedAt = 0;
   niftyCandles() {
@@ -635,6 +640,7 @@ export class Overview implements OnInit, OnDestroy {
     );
   }
   displayOptionCandles() {
+    if (!this.browseOptions && !this.desk.state()?.in_position) return [];
     const token = this.browseOptions ? this.optionToken() : this.desk.state()?.option_token;
     const history = this.browseOptions
       ? this.optionCandles()
@@ -825,7 +831,7 @@ export class Overview implements OnInit, OnDestroy {
   constructor() {
     effect(() => {
       const state = this.desk.state();
-      const token = this.browseOptions ? this.optionToken() : state?.option_token;
+      const token = this.browseOptions ? this.optionToken() : state?.in_position ? state.option_token : 0;
       const authenticated = this.auth.token();
       untracked(() =>
         this.feed.configure(

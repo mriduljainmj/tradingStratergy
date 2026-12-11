@@ -214,6 +214,27 @@ class ExecutionIncident(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class OpenPosition(Base):
+    """An engine's currently open position, persisted so a restart can resume
+    managing it (and so live positions can be reconciled against the broker)."""
+    __tablename__ = 'open_positions'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+    kind = Column(String(10), nullable=False)          # EQUITY | OPTIONS
+    strategy_id = Column(Integer, nullable=True)
+    mode = Column(String(10), nullable=False)          # PAPER | LIVE
+    symbol = Column(String(100), nullable=False)       # broker tradingsymbol
+    direction = Column(String(10), nullable=False)     # LONG | SHORT | CALL | PUT
+    quantity = Column(Integer, nullable=False)
+    entry_price = Column(Float, nullable=False)
+    stop_px = Column(Float)
+    target_px = Column(Float)
+    trading_day = Column(Date, nullable=False)
+    entry_time = Column(DateTime)
+    extra = Column(Text)                               # JSON, engine-specific
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class ChartWorkspace(Base):
     __tablename__ = 'chart_workspaces'
     user_id = Column(Integer, ForeignKey('users.id'), primary_key=True)

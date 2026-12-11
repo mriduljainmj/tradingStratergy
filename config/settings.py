@@ -21,7 +21,7 @@ class TradingConfig:
 
     index_symbol: str = "NSE:NIFTY 50"
     index_token: int = 256265
-    lot_size: int = 75          # NIFTY 50 lot size (75 units per lot as of Nov 2024)
+    lot_size: int = 65          # NIFTY 50 lot size (65 units per lot; confirmed by user, Dec 2026)
     qty_multiplier: int = 1    # number of whole lots (qty = lot_size × qty_multiplier)
 
     target_pts: int = 130

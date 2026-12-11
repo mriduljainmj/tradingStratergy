@@ -101,7 +101,10 @@ export class Shell implements OnInit, OnDestroy {
   auth = inject(Auth);
   desk = inject(Desk);
   menu = signal(false);
-  today = new Date();
+  // A getter, so the header date moves on after midnight if the tab stays open.
+  get today() {
+    return new Date();
+  }
   nav = [
     { path: 'overview', icon: 'overview', label: 'Overview' },
     { path: 'orders', icon: 'markets', label: 'Equity trading' },
