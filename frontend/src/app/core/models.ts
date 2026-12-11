@@ -8,6 +8,7 @@ export interface User {
   broker_id: string;
   has_kite_token: boolean;
   kite_api_key_stored: string;
+  kite_key_source: 'own' | 'shared' | 'missing';
   trade_confirm_modal: boolean;
   photo_base64: string;
 }

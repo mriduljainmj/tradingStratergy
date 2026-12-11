@@ -64,6 +64,11 @@ class User(Base):
             "created_at":         self.created_at.isoformat() if self.created_at else None,
             "kite_api_key_stored": self.kite_api_key_stored or "",
             "has_kite_secret":    bool(self.kite_api_secret_enc),
+            # own    = this account saved its own Kite app key + secret
+            # shared = falling back to the server's key (administrators only)
+            # missing = must save a personal key before connecting
+            "kite_key_source":    ("own" if (self.kite_api_key_stored and self.kite_api_secret_enc)
+                                   else "shared" if self.is_admin else "missing"),
             "has_kite_token":     has_kite_token,
             "kite_token_date":    self.kite_token_date.isoformat() if self.kite_token_date else None,
             "is_admin":            bool(self.is_admin),

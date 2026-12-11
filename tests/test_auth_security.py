@@ -80,6 +80,17 @@ class AuthSecurityTests(unittest.TestCase):
         r = self._callback('good', 'good')
         self.assertNotIn('could+not+be+verified', r.headers['Location'])
 
+    def test_non_admin_must_save_own_kite_key_before_login(self):
+        _, _, h = self._user()
+        me = self.client.get('/api/auth/me', headers=h).json['user']
+        self.assertEqual(me['kite_key_source'], 'missing')
+        r = self.client.get('/api/auth/kite-login-url', headers=h)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('own Kite API key', r.json['error'])
+        self.client.post('/api/auth/kite-credentials', headers=h, json=dict(api_key='k' * 10, api_secret='s' * 10))
+        me = self.client.get('/api/auth/me', headers=h).json['user']
+        self.assertEqual(me['kite_key_source'], 'own')
+
     def test_kite_login_url_carries_a_one_time_state(self):
         _, _, h = self._user()
         self.client.post('/api/auth/kite-credentials', headers=h, json=dict(api_key='k' * 10, api_secret='s' * 10))

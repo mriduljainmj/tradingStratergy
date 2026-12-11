@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, computed, OnInit, OnDestroy } from '@angular/core';
 import { CurrencyPipe, DatePipe } from '@angular/common';
 import { RouterLink } from '@angular/router';
@@ -34,7 +35,8 @@ interface PortfolioSnapshot {
 @Component({
   selector: 'ax-portfolio',
   providers: [MarketFeed],
-  imports: [Heading, ErrorBox, Stat, CurrencyPipe, DatePipe, RouterLink],
+  imports: [
+    CardTable,Heading, ErrorBox, Stat, CurrencyPipe, DatePipe, RouterLink],
   template: `<ax-heading
       title="Your Kite portfolio."
       eyebrow="BROKER ACCOUNT"
@@ -126,7 +128,7 @@ interface PortfolioSnapshot {
         </p>
         @if (snapshot.holdings.length) {
           <div class="portfolio-table">
-            <table>
+            <table axCards>
               <thead>
                 <tr>
                   <th>Instrument</th>
@@ -236,7 +238,7 @@ interface PortfolioSnapshot {
         </p>
         @if (openPositions().length) {
           <div class="portfolio-table">
-            <table>
+            <table axCards>
               <thead>
                 <tr>
                   <th>Instrument</th>

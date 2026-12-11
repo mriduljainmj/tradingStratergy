@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { WatchlistPicker } from '../shared/watchlist-picker';
 import { SymbolSearch } from '../shared/symbol-search';
 import { Component, inject, signal, computed, OnInit, OnDestroy } from '@angular/core';
@@ -12,6 +13,7 @@ import { Icon } from '../shared/icon';
 @Component({
   selector: 'ax-markets',
   imports: [
+    CardTable,
     WatchlistPicker,
     SymbolSearch,
     Heading,
@@ -193,7 +195,7 @@ import { Icon } from '../shared/icon';
         </select>
       </div>
       <div class="table-scroll">
-        <table>
+        <table axCards>
           <thead>
             <tr>
               <th></th>

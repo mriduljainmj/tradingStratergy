@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, OnInit, OnDestroy } from '@angular/core';
 import { CurrencyPipe, DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -47,7 +48,8 @@ interface Review {
 }
 @Component({
   selector: 'ax-equity-orders',
-  imports: [Heading, ErrorBox, FormsModule, CurrencyPipe, DatePipe, RouterLink],
+  imports: [
+    CardTable,Heading, ErrorBox, FormsModule, CurrencyPipe, DatePipe, RouterLink],
   template: `
     <ax-heading
       title="Equity trading."
@@ -326,7 +328,7 @@ interface Review {
         }
       </p>
       <div class="book-scroll">
-        <table>
+        <table axCards>
           <thead>
             <tr>
               <th>Stock / order</th>
@@ -611,6 +613,14 @@ interface Review {
       width: 100%;
       border-collapse: collapse;
       min-width: 900px;
+    }
+    @media (max-width: 640px) {
+      table {
+        min-width: 0;
+      }
+      .book-scroll {
+        overflow-x: visible;
+      }
     }
     th,
     td {

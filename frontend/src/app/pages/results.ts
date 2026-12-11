@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { CurrencyPipe, DecimalPipe } from '@angular/common';
@@ -9,7 +10,8 @@ import { Icon } from '../shared/icon';
 import { Chart } from '../shared/chart';
 @Component({
   selector: 'ax-results',
-  imports: [FormsModule, CurrencyPipe, DecimalPipe, Heading, Stat, ErrorBox, Icon, Chart],
+  imports: [
+    CardTable,FormsModule, CurrencyPipe, DecimalPipe, Heading, Stat, ErrorBox, Icon, Chart],
   template: `<ax-heading
       title="Know what’s working."
       subtitle="Every trade tells a story. Look at the whole picture."
@@ -129,7 +131,7 @@ import { Chart } from '../shared/chart';
         </button>
       </div>
       <div class="table-scroll">
-        <table>
+        <table axCards>
           <thead>
             <tr>
               <th>Date</th>

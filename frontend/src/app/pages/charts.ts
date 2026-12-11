@@ -449,7 +449,13 @@ import { Chart } from '../shared/chart';
     </div>`,
 })
 export class Charts implements OnInit, OnDestroy {
-  watchlistCollapsed = signal(localStorage.getItem('axiom-chart-watchlist-collapsed') === '1');
+  watchlistCollapsed = signal(
+    (() => {
+      const saved = localStorage.getItem('axiom-chart-watchlist-collapsed');
+      // First visit on a phone: keep the watchlist folded so the chart is on screen.
+      return saved === null ? matchMedia('(max-width: 900px)').matches : saved === '1';
+    })(),
+  );
   watchlist = signal<any[]>([]);
   watchlistBusy = signal(false);
   watchlistError = signal('');

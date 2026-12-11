@@ -7,9 +7,9 @@ import { Theme } from '../core/theme';
     [value]="theme.choice()"
     (change)="theme.set($any($event.target).value)"
   >
-    <option value="light">Light theme</option>
-    <option value="dark">Dark theme</option>
-    <option value="system">System theme</option>
+    <option value="light">Light</option>
+    <option value="dark">Dark</option>
+    <option value="system">System</option>
   </select>`,
   styles: `
     :host {

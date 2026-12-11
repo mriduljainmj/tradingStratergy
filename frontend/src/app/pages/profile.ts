@@ -86,6 +86,22 @@ import { Icon } from '../shared/icon';
               <p>Connect for market data, historical sessions and order execution.</p>
             </div>
           </div>
+          @if (auth.user()?.kite_key_source === 'missing') {
+            <div class="alert warning" role="status">
+              <strong>Use your own Kite app.</strong> Zerodha only lets the account that created a
+              Kite app sign in through it, so you need your own API key and secret:
+              <ol>
+                <li>Create an app at <code>developers.kite.trade</code>.</li>
+                <li>Set its redirect URL to <code>{{ callback }}</code>.</li>
+                <li>Paste its API key and secret below, save, then connect.</li>
+              </ol>
+            </div>
+          } @else if (auth.user()?.kite_key_source === 'shared') {
+            <div class="alert info" role="status">
+              Using the server's shared Kite app (administrator only). Save your own key below to
+              use a different Zerodha account.
+            </div>
+          }
           <form (ngSubmit)="credentials()">
             <div class="form-grid">
               <label
@@ -103,7 +119,11 @@ import { Icon } from '../shared/icon';
             <button class="btn" [disabled]="busy()">Save credentials</button>
           </form>
           <div class="button-row broker-buttons">
-            <button class="btn primary" [disabled]="busy()" (click)="connect()">
+            <button
+              class="btn primary"
+              [disabled]="busy() || auth.user()?.kite_key_source === 'missing'"
+              (click)="connect()"
+            >
               Connect with Kite<ax-icon name="arrow" /></button
             ><button
               class="btn danger-ghost"

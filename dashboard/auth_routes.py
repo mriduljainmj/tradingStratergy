@@ -504,6 +504,15 @@ def kite_login_url():
         if not user:
             return _bad("User not found.", 404)
 
+        # Zerodha only lets the account that owns a Kite app log in through it
+        # ("The user is not enabled for the app"). The server's shared key is
+        # therefore for the administrator's own account only.
+        if not user.is_admin and not (user.kite_api_key_stored and user.kite_api_secret_enc):
+            return _bad(
+                "Save your own Kite API key and secret first (Profile → Broker connection). "
+                "Create an app at developers.kite.trade and set its redirect URL to this "
+                "app's callback. Zerodha does not let your account sign in through "
+                "someone else's app key.", 400)
         api_key    = _resolve_kite_api_key(user)
         api_secret = _resolve_kite_api_secret(user)
         if not api_key:

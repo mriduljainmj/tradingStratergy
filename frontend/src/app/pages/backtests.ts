@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { CurrencyPipe, JsonPipe } from '@angular/common';
@@ -33,7 +34,8 @@ import { formatChartTime } from '../shared/chart-time';
       flex-wrap: wrap;
     }
   `,
-  imports: [FormsModule, CurrencyPipe, JsonPipe, Heading, Stat, ErrorBox, Icon, Chart],
+  imports: [
+    CardTable,FormsModule, CurrencyPipe, JsonPipe, Heading, Stat, ErrorBox, Icon, Chart],
   template: `<ax-heading
       title="Test the idea. Build conviction."
       subtitle="Explore historical outcomes before committing capital."
@@ -247,7 +249,7 @@ import { formatChartTime } from '../shared/chart-time';
             </div>
             @if (rows().length) {
               <div class="table-scroll">
-                <table>
+                <table axCards>
                   <thead>
                     <tr>
                       <th>Session / OR end</th>

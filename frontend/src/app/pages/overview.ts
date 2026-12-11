@@ -1,3 +1,4 @@
+import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, OnInit, OnDestroy, effect, untracked } from '@angular/core';
 import { formatChartTime } from '../shared/chart-time';
 import { RouterLink, Router } from '@angular/router';
@@ -45,6 +46,7 @@ import { liveCandles } from '../shared/live-candles';
     }
   `,
   imports: [
+    CardTable,
     RouterLink,
     DecimalPipe,
     CurrencyPipe,
@@ -516,7 +518,7 @@ import { liveCandles } from '../shared/live-candles';
           >
         </div>
         <div class="table-scroll">
-          <table>
+          <table axCards>
             <thead>
               <tr>
                 <th>Call OI</th>
@@ -553,7 +555,7 @@ import { liveCandles } from '../shared/live-candles';
           <a routerLink="/results">View all ↗</a>
         </div>
         <div class="table-scroll">
-          <table>
+          <table axCards>
             <thead>
               <tr>
                 <th>Instrument</th>

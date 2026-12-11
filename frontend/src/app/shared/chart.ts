@@ -38,6 +38,14 @@ import {
   },
   template: `@if (type() === 'candle') {
       <div class="study-toolbar" (dblclick)="$event.stopPropagation()">
+        <button
+          type="button"
+          class="rail-toggle"
+          (click)="railOpen.set(!railOpen())"
+          [attr.aria-expanded]="railOpen()"
+        >
+          Tools
+        </button>
         <button type="button" (click)="panel.set(!panel())" [attr.aria-expanded]="panel()">
           Indicators <span>{{ studies().length || '' }}</span>
         </button>
@@ -186,7 +194,12 @@ import {
       }
 
       @if (type() === 'candle') {
-        <nav class="drawing-rail" aria-label="Drawing tools" (dblclick)="$event.stopPropagation()">
+        <nav
+          class="drawing-rail"
+          [class.rail-hidden]="!railOpen()"
+          aria-label="Drawing tools"
+          (dblclick)="$event.stopPropagation()"
+        >
           <button
             type="button"
             title="Cursor · pan and zoom"
@@ -457,7 +470,9 @@ import {
               (click)="select(true)"
               aria-label="Activate chart interactions"
             >
-              <span>Click to interact · scroll to move down the page</span>
+              <span>{{
+                touch ? 'Tap to interact · swipe still scrolls the page' : 'Click to interact · scroll to move down the page'
+              }}</span>
             </button>
           } @else {
             <button
@@ -465,7 +480,11 @@ import {
               (keydown.enter)="select(false)"
               (keydown.space)="$event.preventDefault(); select(false)"
             >
-              Drag to move · scroll to zoom · double-click to unselect
+              {{
+                touch
+                  ? 'Drag to pan · pinch to zoom · double-tap to unselect'
+                  : 'Drag to move · scroll to zoom · double-click to unselect'
+              }}
             </button>
           }
         </div>
@@ -853,6 +872,55 @@ import {
       padding: 12px 12px 32px;
       touch-action: pan-y;
     }
+    .rail-toggle {
+      display: none;
+    }
+    @media (max-width: 700px) {
+      :host {
+        min-height: 400px;
+      }
+      .study-toolbar {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        gap: 5px;
+        padding: 5px 8px;
+        scrollbar-width: none;
+      }
+      .study-toolbar > * {
+        flex: 0 0 auto;
+        white-space: nowrap;
+      }
+      .study-toolbar button {
+        min-height: 36px;
+      }
+      .study-toolbar [role='status'] {
+        display: none;
+      }
+      .rail-toggle {
+        display: inline-flex;
+        align-items: center;
+      }
+      .drawing-rail.rail-hidden {
+        display: none;
+      }
+      .chart-info {
+        right: 6px;
+        left: 8px;
+        font-size: 10px;
+        line-height: 1.35;
+      }
+      .tool-hint {
+        left: 8px;
+        top: 8px;
+      }
+      .drawing-flyout {
+        left: 46px;
+        width: 170px;
+      }
+      .oscillator-visible {
+        height: 80px;
+      }
+    }
     .chart-activate span,
     .chart-selection {
       background: #142638ed;
@@ -930,6 +998,9 @@ export class Chart implements AfterViewInit, OnChanges, OnDestroy {
   context = input('');
   catalogue = STUDIES;
   panel = signal(false);
+  // Phones start with the drawing rail folded away so the plot gets the width.
+  railOpen = signal(false);
+  touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   objects = signal(false);
   studies = signal<Study[]>([]);
   legendCollapsed = signal(false);
