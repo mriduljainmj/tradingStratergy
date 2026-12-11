@@ -1,3 +1,4 @@
+import { focusedElement, toggleFocus, exitFocus } from '../shared/focus-chart';
 import { CardTable } from '../shared/card-table';
 import { Component, inject, signal, OnInit, OnDestroy, effect, untracked } from '@angular/core';
 import { formatChartTime } from '../shared/chart-time';
@@ -655,12 +656,11 @@ export class Overview implements OnInit, OnDestroy {
   }
   focusedChart = signal<Element | null>(null);
   syncChartFocus() {
-    this.focusedChart.set(document.fullscreenElement);
+    this.focusedChart.set(focusedElement());
   }
   async focusChart(element: HTMLElement) {
     try {
-      if (document.fullscreenElement === element) await document.exitFullscreen();
-      else await element.requestFullscreen();
+      await toggleFocus(element);
     } catch (e) {
       this.error.set('Could not focus chart: ' + message(e));
     }

@@ -1,3 +1,4 @@
+import { focusedElement, toggleFocus, exitFocus } from '../shared/focus-chart';
 import { Component, inject, signal, OnInit, OnDestroy, effect, untracked } from '@angular/core';
 import { WatchlistPicker } from '../shared/watchlist-picker';
 import { MarketFeed } from '../core/market-feed';
@@ -526,15 +527,15 @@ export class Charts implements OnInit, OnDestroy {
   syncChartFocus() {
     const frame = this.fullscreenFrame;
     this.focused.set(
-      frame && document.fullscreenElement === frame ? Number(frame.dataset['chartIndex']) : null,
+      frame && focusedElement() === frame ? Number(frame.dataset['chartIndex']) : null,
     );
   }
   async focusChart(frame: HTMLElement) {
     try {
-      if (document.fullscreenElement === frame) await this.restoreLayout();
+      if (focusedElement() === frame) await this.restoreLayout();
       else {
         this.fullscreenFrame = frame;
-        await frame.requestFullscreen();
+        await toggleFocus(frame);
         this.syncChartFocus();
       }
     } catch (e) {
@@ -543,8 +544,7 @@ export class Charts implements OnInit, OnDestroy {
     }
   }
   async restoreLayout() {
-    if (this.fullscreenFrame && document.fullscreenElement === this.fullscreenFrame)
-      await document.exitFullscreen();
+    if (this.fullscreenFrame && focusedElement() === this.fullscreenFrame) await exitFocus();
     this.focused.set(null);
   }
   private mergedHistory = new WeakMap<any[], any>();
